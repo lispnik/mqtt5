@@ -1,0 +1,84 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+An MQTT v5 client and broker in Common Lisp (SBCL). The protocol is pure Lisp; TLS is pluggable (cl+ssl or pure-tls). Dependencies are managed with ocicl, tests use fiveam.
+
+## Commands
+
+```sh
+# Dependencies (the ocicl/ directory is gitignored; ocicl.csv should be committed)
+ocicl install usocket bordeaux-threads cl+ssl pure-tls fiveam
+
+# Whole suite; exits non-zero on failure
+make test
+
+# One suite: codec, topics, broker, client, tls, interop (all children of the root suite mqtt5)
+sbcl --non-interactive --eval '(asdf:load-system "mqtt5/tests")' \
+     --eval '(uiop:quit (if (fiveam:run! (quote mqtt5/tests::codec)) 0 1))'
+
+# One test, by its (test NAME ...) symbol
+sbcl --non-interactive --eval '(asdf:load-system "mqtt5/tests")' \
+     --eval '(uiop:quit (if (fiveam:run! (quote mqtt5/tests::operation-timeout)) 0 1))'
+```
+
+There is no separate lint or build step; loading the system compiles it. Treat new compiler warnings as failures.
+
+The TLS tests need `openssl` on the PATH (they generate a throwaway PKI in the temp directory), and the interop tests need `mosquitto`, `mosquitto_pub` and `mosquitto_sub`. When a tool is missing those tests are skipped, not failed, so a green run does not mean they ran.
+
+## Architecture
+
+Four ASDF systems, all in `mqtt5.asd`: `mqtt5` (core, depends only on usocket and bordeaux-threads), `mqtt5/cl+ssl` and `mqtt5/pure-tls` (one file each under `src/tls/`), and `mqtt5/tests`. Everything lives in the single package `mqtt5`. The core system is `:serial t`, so a new source file must be placed in the component list in dependency order.
+
+Layers, bottom up:
+
+- **`buffer` / `utf8` / `properties` / `packets` / `codec`**: the wire format. Packets are CLOS objects with generic accessors (`packet-id` works on any packet that has one). Properties are a keyword plist; only `:user-properties` (list of `(name . value)` conses) and `:subscription-identifiers` (list of integers) hold lists. Decoding errors signal `mqtt-protocol-violation` subclasses carrying the MQTT reason code, which the broker and client turn into CONNACK/DISCONNECT codes.
+- **`topics`**: topic validation and matching, shared-subscription parsing, and the subscription trie the broker uses.
+- **`transport`**: a byte transport over plain TCP or a TLS backend. Client and broker both sit on top of it.
+- **`client`** and **`broker`**: independent of each other; both are built on the codec and transport only.
+
+### Transport and TLS backends
+
+A TLS backend is an object registered with `register-tls-backend` that implements `tls-backend-client-stream` and `tls-backend-server-stream`. Each returns the stream plus an IO mode, and the mode drives how the transport is read:
+
+- `:full-duplex` (plain TCP, pure-tls): the reader blocks in `read-packet` while other threads write.
+- `:polled` (cl+ssl): an OpenSSL SSL object cannot be read and written concurrently, so the socket is non-blocking and the reader polls it, then reads under the same lock the writers use.
+
+Transport rules that the client and broker both rely on:
+
+- Exactly one thread reads a transport. Any thread may send, serialized by the transport's send lock.
+- Only the reader thread calls `transport-close`, after its loop ends. Other threads call `transport-shutdown` to wake it.
+
+The core never references cl+ssl or pure-tls symbols. Keep it that way so `mqtt5` loads without either.
+
+### Client threading
+
+Each connected client has a reader thread (dispatches packets, owns closing the transport), a keepalive thread, a delivery thread (runs `:on-message`, then sends the acknowledgement, so acks leave in arrival order), and a reconnect thread while reconnecting. All client state is guarded by the client's lock. Lock order is always client lock, then transport send lock.
+
+QoS 1/2 publishes, subscribes, unsubscribes, re-authentication and requests are tracked as operation objects keyed by packet identifier; blocking calls wait on the operation, and `:wait nil` returns it.
+
+### Broker threading
+
+One accept thread per listener, a reader and a writer thread per connection, and one housekeeping thread (keep alive, will delays, session expiry). A single broker lock guards sessions, subscriptions and retained messages; the sections of `broker.lisp` marked "broker lock held" assume the caller holds it. Outbound packets are queued to the connection's writer thread, so a slow subscriber never blocks a publisher. All state is in memory.
+
+## Tests
+
+`tests/support.lisp` has the harness to use rather than reinvent:
+
+- `with-test-broker` / `with-test-client`: a broker on a free port (`*port*`) and a connected client.
+- `with-raw-connection`, `raw-send`, `raw-read`, `raw-connect`: raw sockets, for packets the client API refuses to build.
+- `with-fake-server` / `fake-accept`: a scripted server, for client behaviour our broker never provokes.
+- `ensure-pki`, `pki-file`, `with-mosquitto`, `program-available-p`: external tools; guard tests on availability so they skip cleanly.
+- `clear-tls-session-cache`: pure-tls keeps a process-wide TLS 1.3 session ticket cache per host name, so a test that expects a full handshake (for example one that expects a certificate to be rejected) must clear it first.
+
+The tests package imports internal symbols from `mqtt5` explicitly in `tests/package.lisp`; add to that list when a test needs another internal.
+
+The README states the number of checks `make test` runs; update it when adding tests.
+
+## Conventions
+
+- Every source file starts with the same header: file name, `SPDX-License-Identifier: MIT`, and the copyright line. Follow it in new files.
+- Comments and tests cite the MQTT v5 specification by section or conformance statement (for example `MQTT-3.2.2-5`).
+- New public API must be exported in `src/package.lisp` and documented in `README.md`.
