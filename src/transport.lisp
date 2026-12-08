@@ -1,0 +1,247 @@
+;;;; transport.lisp
+;;;;
+;;;; SPDX-License-Identifier: MIT
+;;;;
+;;;; Copyright (C) 2026 Matthew Kennedy <burnsidemk@gmail.com>
+;;;;
+;;;; Byte transports: plain TCP via usocket, and TLS through a pluggable
+;;;; backend (see src/tls/). A transport is read by exactly one thread; any
+;;;; thread may send, serialized by the transport's send lock.
+;;;;
+;;;; IO modes:
+;;;;   :FULL-DUPLEX  the reader blocks in READ-PACKET while other threads write.
+;;;;   :POLLED       the stream must not be read and written concurrently (as
+;;;;                 with an OpenSSL SSL object). The reader polls the socket,
+;;;;                 then reads under the same lock writers use. Requires LISTEN
+;;;;                 on the stream to be non-blocking.
+;;;;
+;;;; Ownership: only the reader thread calls TRANSPORT-CLOSE, after its loop
+;;;; has ended. Other threads use TRANSPORT-SHUTDOWN to wake it.
+
+(in-package #:mqtt5)
+
+;;; ------------------------------------------------------------------
+;;; TLS configuration and backends
+
+(defstruct (tls-options (:constructor %make-tls-options))
+  backend
+  verify
+  ca-file
+  ca-directory
+  certificate
+  key
+  key-password
+  hostname
+  alpn-protocols)
+
+(defun make-tls-options (&key backend (verify :default) ca-file ca-directory
+                           certificate key key-password hostname alpn-protocols)
+  "TLS settings for a client connection or a broker listener.
+
+BACKEND        :CL+SSL, :PURE-TLS, or NIL for *DEFAULT-TLS-BACKEND*.
+VERIFY         Client side: true (default) verifies the server certificate and
+               host name; NIL disables verification.
+               Server side: NIL (default) requests no client certificate,
+               :OPTIONAL verifies one if presented, :REQUIRED demands one.
+CA-FILE        PEM file of trusted CA certificates (else the system store).
+CA-DIRECTORY   Directory of trusted CA certificates.
+CERTIFICATE    PEM certificate chain file (server certificate, or client
+               certificate for mutual TLS).
+KEY            PEM private key file for CERTIFICATE.
+KEY-PASSWORD   Password for an encrypted KEY (cl+ssl only).
+HOSTNAME       Client side: name to verify and send in SNI, overriding the
+               host connected to.
+ALPN-PROTOCOLS List of ALPN protocol name strings."
+  (%make-tls-options :backend backend :verify verify :ca-file ca-file
+                     :ca-directory ca-directory :certificate certificate :key key
+                     :key-password key-password :hostname hostname
+                     :alpn-protocols alpn-protocols))
+
+(defun ensure-tls-options (tls)
+  (etypecase tls
+    (tls-options tls)
+    ((eql t) (make-tls-options))
+    (list (apply #'make-tls-options tls))))
+
+(defun client-verify-mode (options)
+  (let ((v (tls-options-verify options)))
+    (cond ((eq v :default) :required)
+          ((null v) nil)
+          ((eq v :optional) :optional)
+          (t :required))))
+
+(defun server-verify-mode (options)
+  (let ((v (tls-options-verify options)))
+    (cond ((member v '(:default nil :none)) nil)
+          ((eq v :optional) :optional)
+          (t :required))))
+
+(defvar *tls-backends* '()
+  "Alist of (name . backend-object) for loaded TLS backends.")
+
+(defvar *default-tls-backend* nil
+  "Name of the TLS backend used when TLS-OPTIONS do not name one. NIL means the
+first backend that was loaded.")
+
+(defun register-tls-backend (name backend)
+  (setf *tls-backends* (cons (cons name backend) (remove name *tls-backends* :key #'car)))
+  name)
+
+(defun available-tls-backends ()
+  (reverse (mapcar #'car *tls-backends*)))
+
+(defun find-tls-backend (name)
+  (let ((name (or name *default-tls-backend* (car (car (last *tls-backends*))))))
+    (or (cdr (assoc name *tls-backends*))
+        (error 'tls-backend-unavailable :message name))))
+
+(defgeneric tls-backend-client-stream (backend socket options hostname)
+  (:documentation "Perform a client TLS handshake over usocket SOCKET. Returns the
+binary TLS stream and the IO mode (:FULL-DUPLEX or :POLLED)."))
+
+(defgeneric tls-backend-server-stream (backend socket options)
+  (:documentation "Perform a server TLS handshake over usocket SOCKET. Returns the
+binary TLS stream and the IO mode."))
+
+(defgeneric tls-backend-peer-certificate (backend stream)
+  (:documentation "The peer certificate object, if any.")
+  (:method (backend stream) (declare (ignore backend stream)) nil))
+
+;;; ------------------------------------------------------------------
+;;; Transports
+
+(defclass transport ()
+  ((socket :initarg :socket :reader transport-socket)
+   (stream :initarg :stream :reader transport-stream)
+   (io-mode :initarg :io-mode :initform :full-duplex :reader transport-io-mode)
+   (tls-backend :initarg :tls-backend :initform nil :reader transport-tls-backend)
+   (send-lock :initform (bt:make-lock "mqtt5 transport") :reader transport-send-lock)
+   (closed :initform nil :accessor transport-closed-p)
+   (shut :initform nil :accessor transport-shut-p)
+   (peer :initarg :peer :initform nil :reader transport-peer)))
+
+(defmethod print-object ((tr transport) stream)
+  (print-unreadable-object (tr stream :type t :identity t)
+    (format stream "~@[~a ~]~(~a~)~:[~; closed~]"
+            (transport-peer tr) (transport-io-mode tr) (transport-closed-p tr))))
+
+(defun socket-peer-string (sock)
+  (ignore-errors
+   (format nil "~a:~d"
+           (let ((addr (usocket:get-peer-address sock)))
+             (if (vectorp addr) (usocket:vector-quad-to-dotted-quad addr) addr))
+           (usocket:get-peer-port sock))))
+
+(defun make-tcp-socket-transport (sock)
+  (make-instance 'transport :socket sock :stream (usocket:socket-stream sock)
+                            :io-mode :full-duplex :peer (socket-peer-string sock)))
+
+(defun make-tls-socket-transport (sock options &key server hostname timeout)
+  (let ((backend (find-tls-backend (tls-options-backend options))))
+    (multiple-value-bind (stream mode)
+        (with-timeout-watchdog (timeout (lambda ()
+                                          (ignore-errors
+                                           (usocket:socket-shutdown sock :io))))
+          (if server
+              (tls-backend-server-stream backend sock options)
+              (tls-backend-client-stream backend sock options hostname)))
+      (make-instance 'transport :socket sock :stream stream :io-mode mode
+                                :tls-backend backend
+                                :peer (socket-peer-string sock)))))
+
+(defun open-transport (host port &key tls (connect-timeout 30))
+  "Connect to HOST:PORT, with TLS if TLS is true (T, a TLS-OPTIONS, or a plist
+of MAKE-TLS-OPTIONS arguments)."
+  (let ((sock (usocket:socket-connect host port :element-type 'octet
+                                                :timeout connect-timeout
+                                                :nodelay t))
+        (ok nil))
+    (unwind-protect
+         (prog1 (if tls
+                    (let ((options (ensure-tls-options tls)))
+                      (make-tls-socket-transport sock options
+                                                 :hostname (or (tls-options-hostname options)
+                                                               host)
+                                                 :timeout connect-timeout))
+                    (make-tcp-socket-transport sock))
+           (setf ok t))
+      (unless ok (ignore-errors (usocket:socket-close sock))))))
+
+(defun transport-send-octets (transport octets)
+  "Write OCTETS and flush. Signals CONNECTION-LOST if the transport is closed or
+the write fails."
+  (bt:with-lock-held ((transport-send-lock transport))
+    (when (or (transport-closed-p transport) (transport-shut-p transport))
+      (error 'connection-lost :message "transport is closed"))
+    (handler-case
+        (let ((stream (transport-stream transport)))
+          (write-sequence octets stream)
+          (finish-output stream))
+      (error (e)
+        (setf (transport-shut-p transport) t)
+        (ignore-errors (usocket:socket-shutdown (transport-socket transport) :io))
+        (error 'connection-lost :message (princ-to-string e)))))
+  octets)
+
+(defun transport-send-packet (transport packet)
+  (transport-send-octets transport (encode-packet packet)))
+
+(defun socket-wait-readable (socket timeout)
+  "Wait up to TIMEOUT seconds for SOCKET's descriptor to become readable.
+This must not touch the socket's Lisp stream: USOCKET:WAIT-FOR-INPUT calls
+LISTEN on it, and SBCL's fd-stream LISTEN can read bytes into the Lisp
+buffer, where a TLS library reading the descriptor directly never sees them."
+  #+sbcl
+  (sb-sys:wait-until-fd-usable
+   (sb-bsd-sockets:socket-file-descriptor (usocket:socket socket)) :input timeout)
+  #-sbcl
+  (usocket:wait-for-input socket :timeout timeout :ready-only t))
+
+(defun transport-read-packet (transport &key maximum-packet-size)
+  "Read the next packet. Returns NIL at end of stream or after shutdown."
+  (let ((stream (transport-stream transport)))
+    (ecase (transport-io-mode transport)
+      (:full-duplex
+       (read-packet stream :maximum-packet-size maximum-packet-size))
+      (:polled
+       (let ((idle-spins 0))
+         (loop
+           (when (or (transport-shut-p transport) (transport-closed-p transport))
+             (return nil))
+           (let ((packet
+                   (bt:with-lock-held ((transport-send-lock transport))
+                     (when (listen stream)
+                       (list (read-packet stream :maximum-packet-size maximum-packet-size))))))
+             (when packet
+               (return (car packet))))
+           (if (socket-wait-readable (transport-socket transport) 0.5)
+               ;; Readable but no application data yet (a partial TLS record
+               ;; or a post-handshake message). Avoid spinning.
+               (when (> (incf idle-spins) 3)
+                 (sleep 0.005))
+               (setf idle-spins 0))))))))
+
+(defun transport-shutdown (transport)
+  "Wake the reader and make further sends fail, without freeing anything."
+  (unless (transport-shut-p transport)
+    (setf (transport-shut-p transport) t)
+    (ignore-errors (usocket:socket-shutdown (transport-socket transport) :io))))
+
+(defun transport-close (transport)
+  "Release the transport. Only the reader thread (or the thread that opened the
+transport, before a reader exists) may call this."
+  (transport-shutdown transport)
+  (bt:with-lock-held ((transport-send-lock transport))
+    (unless (transport-closed-p transport)
+      (setf (transport-closed-p transport) t)
+      (ignore-errors (close (transport-stream transport) :abort t))
+      (ignore-errors (usocket:socket-close (transport-socket transport))))))
+
+;;; ------------------------------------------------------------------
+;;; Listening
+
+(defun open-listener (host port)
+  (usocket:socket-listen host port :reuse-address t :element-type 'octet :backlog 128))
+
+(defun listener-port (listener)
+  (usocket:get-local-port listener))

@@ -1,0 +1,531 @@
+;;;; broker-tests.lisp
+;;;;
+;;;; SPDX-License-Identifier: MIT
+;;;;
+;;;; Copyright (C) 2026 Matthew Kennedy <burnsidemk@gmail.com>
+;;;;
+;;;; Broker behaviour, exercised through the client and through raw sockets.
+
+(in-package #:mqtt5/tests)
+
+(def-suite broker :in mqtt5 :description "Broker and client end to end")
+(in-suite broker)
+
+(test qos-levels
+  (with-test-broker ()
+    (with-test-client (sub :client-id "sub")
+      (is (equal '(2) (subscribe sub "q/#" :qos 2)))
+      (with-test-client (pub :client-id "pub")
+        (is (null (publish pub "q/0" "zero" :qos 0)))
+        (is (eql 0 (publish pub "q/1" "one" :qos 1)))
+        (is (eql 0 (publish pub "q/2" "two" :qos 2)))
+        (let ((ms (receive-all sub)))
+          (is (equal '("zero" "one" "two") (payloads ms)))
+          (is (equal '(0 1 2) (mapcar #'message-qos ms))))))))
+
+(test qos-downgrade-to-subscription
+  (with-test-broker ()
+    (with-test-client (sub :client-id "sub")
+      (subscribe sub "d" :qos 1)
+      (with-test-client (pub :client-id "pub")
+        (publish pub "d" "x" :qos 2)
+        (is (equal '(1) (mapcar #'message-qos (receive-all sub))))))))
+
+(test properties-forwarded
+  (with-test-broker ()
+    (with-test-client (sub :client-id "sub")
+      (subscribe sub "p" :qos 1)
+      (with-test-client (pub :client-id "pub")
+        (publish pub "p" "{}" :qos 1
+                              :properties '(:content-type "application/json"
+                                            :payload-format-indicator 1
+                                            :response-topic "reply/here"
+                                            :correlation-data "abc"
+                                            :message-expiry-interval 100
+                                            :user-properties (("a" . "1") ("a" . "2"))))
+        (let ((m (receive-message sub :timeout 3)))
+          (is (string= "application/json" (message-property m :content-type)))
+          (is (= 1 (message-property m :payload-format-indicator)))
+          (is (string= "reply/here" (message-property m :response-topic)))
+          (is (equalp (utf8-encode "abc") (message-property m :correlation-data)))
+          (is (<= 99 (message-property m :message-expiry-interval) 100))
+          (is (equal '(("a" . "1") ("a" . "2")) (message-user-properties m))))))))
+
+(test puback-no-matching-subscribers
+  (with-test-broker ()
+    (with-test-client (pub :client-id "pub")
+      (is (eql #x10 (publish pub "nobody/home" "x" :qos 1)))
+      (is (eql #x10 (publish pub "nobody/home" "x" :qos 2))))))
+
+(test retained-messages
+  (with-test-broker ()
+    (with-test-client (pub :client-id "pub")
+      (publish pub "r/a" "A" :qos 1 :retain t)
+      (publish pub "r/b" "B" :qos 1 :retain t)
+      (is (= 2 (broker-retained-count *broker*)))
+      (with-test-client (sub :client-id "sub")
+        (subscribe sub "r/+" :qos 1)
+        (let ((ms (receive-all sub)))
+          (is (equal '("A" "B") (sort (payloads ms) #'string<)))
+          (is (every #'message-retain ms) "retained delivery has RETAIN set")))
+      ;; Empty payload deletes.
+      (publish pub "r/a" nil :qos 1 :retain t)
+      (is (= 1 (broker-retained-count *broker*))))))
+
+(test retain-handling-and-retain-as-published
+  (with-test-broker ()
+    (with-test-client (pub :client-id "pub")
+      (publish pub "rh" "kept" :qos 1 :retain t)
+      (with-test-client (sub :client-id "sub")
+        ;; 2: never send retained on subscribe
+        (subscribe sub '("rh" :qos 1 :retain-handling 2))
+        (is (null (receive-all sub :timeout 0.3)))
+        ;; 1: only for a new subscription -- this one already exists
+        (subscribe sub '("rh" :qos 1 :retain-handling 1))
+        (is (null (receive-all sub :timeout 0.3)))
+        ;; 0: always
+        (subscribe sub '("rh" :qos 1 :retain-handling 0))
+        (is (equal '("kept") (payloads (receive-all sub))))
+        ;; Live messages: RETAIN cleared unless retain-as-published.
+        (publish pub "rh" "live" :qos 1 :retain t)
+        (is (equal '(nil) (mapcar #'message-retain (receive-all sub))))
+        (subscribe sub '("rh" :qos 1 :retain-handling 2 :retain-as-published t))
+        (publish pub "rh" "live2" :qos 1 :retain t)
+        (is (equal '(t) (mapcar #'message-retain (receive-all sub))))))))
+
+(test no-local
+  (with-test-broker ()
+    (with-test-client (c :client-id "self")
+      (subscribe c '("nl" :qos 1 :no-local t))
+      (publish c "nl" "mine" :qos 1)
+      (is (null (receive-all c :timeout 0.3)))
+      (with-test-client (other :client-id "other")
+        (publish other "nl" "theirs" :qos 1)
+        (is (equal '("theirs") (payloads (receive-all c))))))))
+
+(test overlapping-subscriptions-and-identifiers
+  (with-test-broker ()
+    (with-test-client (sub :client-id "sub")
+      (subscribe sub "o/+" :qos 0 :subscription-identifier 1)
+      (subscribe sub "o/#" :qos 2 :subscription-identifier 2)
+      (with-test-client (pub :client-id "pub")
+        (publish pub "o/x" "once" :qos 2)
+        (let ((ms (receive-all sub)))
+          (is (= 1 (length ms)) "one copy for overlapping subscriptions")
+          (is (= 2 (message-qos (first ms))) "highest granted QoS")
+          (is (equal '(1 2) (message-property (first ms) :subscription-identifiers))))))))
+
+(test unsubscribe-reason-codes
+  (with-test-broker ()
+    (with-test-client (c :client-id "c")
+      (subscribe c "u/1")
+      (is (equal '(0 #x11) (unsubscribe c '("u/1" "u/2"))))
+      (with-test-client (pub :client-id "pub")
+        (publish pub "u/1" "gone" :qos 1)
+        (is (null (receive-all c :timeout 0.3)))))))
+
+(test invalid-filters-rejected-in-suback
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (is (typep (raw-connect s :client-id "raw") 'connack-packet))
+      (raw-send s (make-instance 'subscribe-packet
+                                 :id 1 :subscriptions (list (make-subscription "a/#/b")
+                                                            (make-subscription "$share/g")
+                                                            (make-subscription "ok"))))
+      (let ((ack (raw-read s)))
+        (is (typep ack 'suback-packet))
+        (is (equal '(#x8F #x8F 0) (packet-reason-codes ack)))))))
+
+(test will-on-abnormal-disconnect
+  (with-test-broker ()
+    (with-test-client (watcher :client-id "watcher")
+      (subscribe watcher "wills/#" :qos 1)
+      (let ((c (test-client :client-id "dying" :keep-alive 0
+                            :will '(:topic "wills/dying" :payload "gone" :qos 1))))
+        (connect c)
+        (kill-connection c)
+        (is (equal '("gone") (payloads (receive-all watcher))))
+        (ignore-errors (disconnect c))))))
+
+(test no-will-on-normal-disconnect
+  (with-test-broker ()
+    (with-test-client (watcher :client-id "watcher")
+      (subscribe watcher "wills/#" :qos 1)
+      (let ((c (test-client :client-id "polite" :will '(:topic "wills/polite" :payload "x"))))
+        (connect c)
+        (disconnect c)
+        (is (null (receive-all watcher :timeout 0.5))))
+      (let ((c (test-client :client-id "explicit" :will '(:topic "wills/explicit" :payload "y"))))
+        (connect c)
+        (disconnect c :reason-code #x04)
+        (is (equal '("y") (payloads (receive-all watcher))))))))
+
+(test will-delay-cancelled-by-reconnect
+  (with-test-broker ()
+    (with-test-client (watcher :client-id "watcher")
+      (subscribe watcher "wills/#" :qos 1)
+      (let ((c (test-client :client-id "flaky" :clean-start nil :session-expiry-interval 60
+                            :will '(:topic "wills/flaky" :payload "late"
+                                    :properties (:will-delay-interval 2)))))
+        (connect c)
+        (kill-connection c)
+        (sleep 0.5)
+        (ignore-errors (disconnect c))
+        (let ((c2 (test-client :client-id "flaky" :clean-start nil :session-expiry-interval 60)))
+          (connect c2)
+          (is (client-session-present c2))
+          (is (null (receive-all watcher :timeout 2.5)) "reconnect cancels the delayed will")
+          (disconnect c2))))))
+
+(test will-delay-fires
+  (with-test-broker ()
+    (with-test-client (watcher :client-id "watcher")
+      (subscribe watcher "wills/#" :qos 1)
+      (let ((c (test-client :client-id "slow" :session-expiry-interval 60
+                            :will '(:topic "wills/slow" :payload "eventually"
+                                    :properties (:will-delay-interval 1)))))
+        (connect c)
+        (kill-connection c)
+        (is (null (receive-all watcher :timeout 0.5)) "not before the delay")
+        (is (equal '("eventually") (payloads (receive-all watcher :timeout 2))))
+        (ignore-errors (disconnect c))))))
+
+(test persistent-session-queues-messages
+  (with-test-broker ()
+    (let ((c (test-client :client-id "durable" :clean-start t :session-expiry-interval 60)))
+      (connect c)
+      (subscribe c "jobs" :qos 1)
+      (disconnect c))
+    (with-test-client (pub :client-id "pub")
+      (dotimes (i 3) (publish pub "jobs" (format nil "job~d" i) :qos 1)))
+    (with-test-client (c :client-id "durable" :clean-start nil :session-expiry-interval 60)
+      (is (client-session-present c))
+      (is (equal '("job0" "job1" "job2") (payloads (receive-all c)))))))
+
+(test clean-start-discards-session
+  (with-test-broker ()
+    (let ((c (test-client :client-id "fresh" :session-expiry-interval 60)))
+      (connect c)
+      (subscribe c "x" :qos 1)
+      (disconnect c))
+    (with-test-client (c :client-id "fresh" :clean-start t)
+      (is (not (client-session-present c)))
+      (with-test-client (pub :client-id "pub")
+        (is (eql #x10 (publish pub "x" "nobody" :qos 1)))))))
+
+(test session-expiry
+  (with-test-broker ()
+    (let ((c (test-client :client-id "brief" :session-expiry-interval 1)))
+      (connect c)
+      (subscribe c "x" :qos 1)
+      (disconnect c))
+    (is (= 1 (broker-session-count *broker*)))
+    (is (wait-until (lambda () (zerop (broker-session-count *broker*))) :timeout 3))))
+
+(test disconnect-can-change-session-expiry
+  (with-test-broker ()
+    (let ((c (test-client :client-id "changer" :session-expiry-interval 60)))
+      (connect c)
+      (disconnect c :session-expiry-interval 0))
+    (is (wait-until (lambda () (zerop (broker-session-count *broker*))) :timeout 2))))
+
+(test session-takeover
+  (with-test-broker ()
+    (let* ((reason nil)
+           (first (test-client :client-id "same"
+                               :on-disconnect (lambda (c e) (declare (ignore c)) (setf reason e)))))
+      (connect first)
+      (with-test-client (second :client-id "same")
+        (is (wait-until (lambda () reason)))
+        (is (typep reason 'disconnected-by-server))
+        (is (= #x8E (condition-reason-code reason)))
+        (is (connectedp second)))
+      (ignore-errors (disconnect first)))))
+
+(test assigned-client-identifier
+  (with-test-broker ()
+    (with-test-client (c :client-id "")
+      (is (plusp (length (client-client-id c))))
+      (is (equal (client-client-id c) (client-server-property c :assigned-client-identifier))))))
+
+(test shared-subscription-distribution
+  (with-test-broker ()
+    (with-test-client (a :client-id "worker-a")
+      (with-test-client (b :client-id "worker-b")
+        (subscribe a "$share/workers/tasks" :qos 1)
+        (subscribe b "$share/workers/tasks" :qos 1)
+        (with-test-client (pub :client-id "pub")
+          (dotimes (i 10) (publish pub "tasks" (format nil "~d" i) :qos 1))
+          (let ((ga (receive-all a)) (gb (receive-all b)))
+            (is (= 10 (+ (length ga) (length gb))))
+            (is (plusp (length ga)))
+            (is (plusp (length gb)))))))))
+
+(test shared-subscription-no-local-is-protocol-error
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-connect s :client-id "raw")
+      (raw-send s (make-instance 'subscribe-packet
+                                 :id 1 :subscriptions (list (make-subscription "$share/g/t"
+                                                                               :no-local t))))
+      (let ((p (raw-read s)))
+        (is (typep p 'disconnect-packet))
+        (is (= #x82 (packet-reason-code p)))))))
+
+(test client-topic-aliases
+  (with-test-broker (:topic-alias-maximum 4)
+    (with-test-client (sub :client-id "sub")
+      (subscribe sub "alias/#")
+      (with-test-client (pub :client-id "pub" :auto-topic-alias t)
+        (dotimes (i 3) (publish pub "alias/long/topic/name" (format nil "~d" i) :qos 1))
+        (publish pub "alias/other" "o" :qos 1)
+        (let ((ms (receive-all sub)))
+          (is (equal '("alias/long/topic/name" "alias/long/topic/name"
+                       "alias/long/topic/name" "alias/other")
+                     (mapcar #'message-topic ms))))))))
+
+(test topic-alias-errors
+  (with-test-broker (:topic-alias-maximum 2)
+    (with-raw-connection (s)
+      (raw-connect s :client-id "raw")
+      (raw-send s (make-instance 'publish-packet :topic "" :properties '(:topic-alias 1)))
+      (let ((p (raw-read s)))
+        (is (typep p 'disconnect-packet))
+        (is (= #x82 (packet-reason-code p)) "unknown alias")))
+    (with-raw-connection (s)
+      (raw-connect s :client-id "raw2")
+      (raw-send s (make-instance 'publish-packet :topic "a" :properties '(:topic-alias 3)))
+      (let ((p (raw-read s)))
+        (is (= #x94 (packet-reason-code p)) "alias above maximum")))))
+
+(test server-receive-maximum-is-honoured
+  (with-test-broker (:receive-maximum 2)
+    (with-test-client (sub :client-id "sub")
+      (subscribe sub "rm" :qos 2)
+      (with-test-client (pub :client-id "pub")
+        (is (= 2 (client-server-property pub :receive-maximum)))
+        (let ((ops (loop for i below 20
+                         collect (publish pub "rm" (format nil "~d" i) :qos 2 :wait nil))))
+          (is (= 20 (length ops)))
+          (is (= 20 (length (receive-all sub :timeout 1)))))))))
+
+(test client-receive-maximum-flow-control
+  (with-test-broker ()
+    (with-test-client (sub :client-id "slowpoke" :receive-maximum 1
+                           :on-message (lambda (c m) (declare (ignore c m)) (sleep 0.02)))
+      (subscribe sub "flow" :qos 1)
+      (let ((count 0) (lock (bt:make-lock)))
+        (setf (mqtt5::client-on-message sub)
+              (lambda (c m) (declare (ignore c m))
+                (bt:with-lock-held (lock) (incf count))))
+        (with-test-client (pub :client-id "pub")
+          (dotimes (i 25) (publish pub "flow" "x" :qos 1))
+          (is (wait-until (lambda () (= 25 count)) :timeout 5)))))))
+
+(test receive-maximum-exceeded-disconnects
+  (with-test-broker (:receive-maximum 1)
+    (with-raw-connection (s)
+      (raw-connect s :client-id "greedy")
+      (raw-send s (make-instance 'publish-packet :topic "t" :qos 2 :id 1))
+      (is (typep (raw-read s) 'pubrec-packet))
+      (raw-send s (make-instance 'publish-packet :topic "t" :qos 2 :id 2))
+      (let ((p (raw-read s)))
+        (is (typep p 'disconnect-packet))
+        (is (= #x93 (packet-reason-code p)))))))
+
+(test qos2-duplicate-not-redelivered
+  (with-test-broker ()
+    (with-test-client (sub :client-id "sub")
+      (subscribe sub "dup" :qos 2)
+      (with-raw-connection (s)
+        (raw-connect s :client-id "raw")
+        (raw-send s (make-instance 'publish-packet :topic "dup" :qos 2 :id 9 :payload "once"))
+        (is (typep (raw-read s) 'pubrec-packet))
+        (raw-send s (make-instance 'publish-packet :topic "dup" :qos 2 :id 9 :dup t :payload "once"))
+        (is (typep (raw-read s) 'pubrec-packet))
+        (raw-send s (make-instance 'pubrel-packet :id 9))
+        (is (typep (raw-read s) 'pubcomp-packet))
+        (raw-send s (make-instance 'pubrel-packet :id 9))
+        (is (= #x92 (packet-reason-code (raw-read s))) "second PUBREL: id not found"))
+      (is (equal '("once") (payloads (receive-all sub)))))))
+
+(test message-expiry
+  (with-test-broker ()
+    (with-test-client (pub :client-id "pub")
+      (publish pub "exp/retained" "short" :qos 1 :retain t
+                                          :properties '(:message-expiry-interval 1))
+      (sleep 2.1)
+      (with-test-client (sub :client-id "sub")
+        (subscribe sub "exp/#" :qos 1)
+        (is (null (receive-all sub :timeout 0.3)) "expired retained message not delivered")))
+    ;; Queued for an offline session.
+    (let ((c (test-client :client-id "offline" :session-expiry-interval 60)))
+      (connect c)
+      (subscribe c "exp/q" :qos 1)
+      (disconnect c))
+    (with-test-client (pub :client-id "pub")
+      (publish pub "exp/q" "stale" :qos 1 :properties '(:message-expiry-interval 1))
+      (publish pub "exp/q" "fresh" :qos 1 :properties '(:message-expiry-interval 60)))
+    (sleep 2.1)
+    (with-test-client (c :client-id "offline" :clean-start nil :session-expiry-interval 60)
+      (is (equal '("fresh") (payloads (receive-all c)))))))
+
+(test dollar-topics-not-matched-by-wildcards
+  (with-test-broker ()
+    (with-test-client (sub :client-id "sub")
+      (subscribe sub "#")
+      (subscribe sub "$SYS/#")
+      (broker-publish *broker* "$SYS/uptime" "1")
+      (broker-publish *broker* "normal" "2")
+      (let ((ms (receive-all sub)))
+        (is (equal '("$SYS/uptime" "normal") (sort (mapcar #'message-topic ms) #'string<)))
+        (is (= 2 (length ms)) "$SYS message delivered once, via $SYS/#")))))
+
+(test authentication
+  (with-test-broker (:authenticate (lambda (id user pass)
+                                     (declare (ignore id))
+                                     (and (equal user "alice")
+                                          (equalp pass (utf8-encode "secret")))))
+    (with-test-client (c :client-id "a" :username "alice" :password "secret")
+      (is (connectedp c)))
+    (handler-case (progn (connect (test-client :client-id "b" :username "alice" :password "wrong"))
+                         (fail "connected with a bad password"))
+      (connection-refused (e) (is (= #x86 (condition-reason-code e)))))))
+
+(test enhanced-authentication
+  ;; A toy challenge/response: the server sends a nonce, the client must
+  ;; return it reversed.
+  (let ((server (lambda (id method data state)
+                  (declare (ignore id method))
+                  (cond ((null state) (values :continue "nonce-123" :challenged))
+                        ((equalp data (utf8-encode (reverse "nonce-123")))
+                         (values :success "welcome" nil))
+                        (t (values :fail nil nil)))))
+        (client (lambda (c method data rc)
+                  (declare (ignore c method rc))
+                  (reverse (utf8-decode data)))))
+    (with-test-broker (:enhanced-authenticate server)
+      (with-test-client (c :client-id "e" :authentication-method "REVERSE" :auth-handler client)
+        (is (connectedp c))
+        (is (equalp (utf8-encode "welcome") (client-server-property c :authentication-data)))
+        (is (equalp (utf8-encode "welcome")
+                    (getf (reauthenticate c :timeout 5) :authentication-data))))
+      (handler-case (progn (connect (test-client :client-id "e2" :authentication-method "REVERSE"
+                                                 :auth-handler (lambda (&rest r)
+                                                                 (declare (ignore r)) "wrong")))
+                           (fail "authenticated with a wrong answer"))
+        (connection-refused (e) (is (= #x87 (condition-reason-code e))))))
+    (with-test-broker ()
+      (handler-case (progn (connect (test-client :client-id "e3" :authentication-method "NOPE"
+                                                 :auth-handler client))
+                           (fail "connected with an unsupported method"))
+        (connection-refused (e) (is (= #x8C (condition-reason-code e))))))))
+
+(test authorization
+  (with-test-broker (:authorize-publish (lambda (id user topic qos retain)
+                                          (declare (ignore id user qos retain))
+                                          (not (eql 0 (search "secret/" topic))))
+                     :authorize-subscribe (lambda (id user filter qos)
+                                            (declare (ignore id user qos))
+                                            (cond ((string= filter "forbidden") nil)
+                                                  ((string= filter "capped") 0)
+                                                  (t t))))
+    (with-test-client (c :client-id "c")
+      (is (equal '(#x87 0 1) (subscribe c '(("forbidden" :qos 1) ("capped" :qos 2)
+                                            ("open" :qos 1)))))
+      (handler-case (progn (publish c "secret/x" "no" :qos 1) (fail "publish allowed"))
+        (operation-failed (e) (is (= #x87 (condition-reason-code e))))))))
+
+(test maximum-qos
+  (with-test-broker (:maximum-qos 1)
+    (with-test-client (c :client-id "c")
+      (is (= 1 (client-server-property c :maximum-qos)))
+      (is (equal '(1) (subscribe c "m" :qos 2)))
+      (signals operation-failed (publish c "m" "x" :qos 2)))))
+
+(test maximum-packet-size
+  (with-test-broker (:maximum-packet-size 128)
+    (with-test-client (c :client-id "c")
+      (signals packet-too-large (publish c "big" (make-string 200 :initial-element #\x) :qos 1))
+      (is (eql #x10 (publish c "small" "ok" :qos 1)))))
+  ;; Messages larger than the client's limit are discarded by the broker.
+  (with-test-broker ()
+    (with-test-client (small :client-id "small" :maximum-packet-size 64)
+      (subscribe small "sz" :qos 1)
+      (with-test-client (pub :client-id "pub")
+        (publish pub "sz" (make-string 100 :initial-element #\x) :qos 1)
+        (publish pub "sz" "fits" :qos 1)
+        (is (equal '("fits") (payloads (receive-all small))))))))
+
+(test retain-not-available
+  (with-test-broker (:retain-available nil)
+    (with-test-client (c :client-id "c")
+      (signals operation-failed (publish c "r" "x" :qos 1 :retain t)))))
+
+(test request-response
+  (with-test-broker (:response-information "replies")
+    (with-test-client (svc :client-id "service"
+                           :on-message (lambda (c m)
+                                         (publish c (message-property m :response-topic)
+                                                  (string-upcase (message-payload-string m))
+                                                  :qos 1 :wait nil
+                                                  :properties (list :correlation-data
+                                                                    (message-property
+                                                                     m :correlation-data)))))
+      (subscribe svc "svc/upcase" :qos 1)
+      (with-test-client (c :client-id "caller" :request-response-information t)
+        (is (string= "replies" (client-server-property c :response-information)))
+        (is (string= "HELLO" (message-payload-string
+                              (request c "svc/upcase" "hello" :timeout 5))))
+        (is (string= "AGAIN" (message-payload-string
+                              (request c "svc/upcase" "again" :timeout 5))))))))
+
+(test keep-alive-timeout
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-connect s :client-id "silent" :keep-alive 1)
+      (let ((start (get-internal-real-time))
+            (p (raw-read s)))
+        (is (typep p 'disconnect-packet))
+        (is (= #x8D (packet-reason-code p)))
+        (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 3))))))
+
+(test server-keep-alive
+  (with-test-broker (:server-keep-alive 1)
+    (with-test-client (c :client-id "c" :keep-alive 300)
+      (is (= 1 (client-server-property c :server-keep-alive)))
+      (sleep 2.5)
+      (is (connectedp c) "client pings at the server's keep alive"))))
+
+(test protocol-version-3-refused
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-send s (octets #x10 #x0D #x00 #x04 #x4D #x51 #x54 #x54 #x04 #x02 #x00 #x3C #x00 #x01 #x61))
+      (is (equalp (octets #x20 #x02 #x00 #x01) (raw-read-octets s 4))))))
+
+(test first-packet-must-be-connect
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-send s (make-instance 'pingreq-packet))
+      (is (member (raw-read s) '(nil :closed))))))
+
+(test malformed-connect-gets-connack
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (let ((wire (encode-packet (make-instance 'connect-packet :client-id "a"))))
+        (setf (aref wire 9) (logior (aref wire 9) 1))
+        (raw-send s wire)
+        (let ((p (raw-read s)))
+          (is (typep p 'connack-packet))
+          (is (= #x81 (packet-reason-code p))))))))
+
+(test stop-broker-disconnects-clients
+  (let ((reason nil))
+    (with-test-broker ()
+      (let ((c (test-client :client-id "c"
+                            :on-disconnect (lambda (c e) (declare (ignore c)) (setf reason e)))))
+        (connect c)
+        (stop-broker *broker*)
+        (is (wait-until (lambda () reason)))
+        (is (= #x8B (condition-reason-code reason)))
+        (ignore-errors (disconnect c))))))

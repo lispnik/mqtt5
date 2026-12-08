@@ -1,0 +1,275 @@
+;;;; codec-tests.lisp
+;;;;
+;;;; SPDX-License-Identifier: MIT
+;;;;
+;;;; Copyright (C) 2026 Matthew Kennedy <burnsidemk@gmail.com>
+
+(in-package #:mqtt5/tests)
+
+(def-suite codec :in mqtt5 :description "Encoding and decoding")
+(in-suite codec)
+
+;;; Variable byte integers (1.5.5)
+
+(test varint-boundaries
+  (loop for (value size) in '((0 1) (127 1) (128 2) (16383 2) (16384 3)
+                              (2097151 3) (2097152 4) (268435455 4))
+        do (let* ((buf (make-obuf))
+                  (octets (progn (put-varint buf value) (obuf-octets buf))))
+             (is (= size (length octets)) "~d encodes in ~d bytes" value size)
+             (is (= size (varint-size value)))
+             (is (= value (get-varint (make-ibuf octets)))))))
+
+(test varint-spec-examples
+  (let ((buf (make-obuf)))
+    (put-varint buf 321)
+    (is (equalp (octets #xC1 #x02) (obuf-octets buf)))))
+
+(test varint-out-of-range
+  (signals mqtt-error (put-varint (make-obuf) 268435456))
+  (signals mqtt-error (put-varint (make-obuf) -1))
+  (signals-reason (#x81) (get-varint (make-ibuf (octets #xFF #xFF #xFF #xFF #x01)))))
+
+;;; UTF-8 (1.5.4)
+
+(test utf8-roundtrip
+  (let ((s (coerce (list #\a (code-char #xE9) (code-char #x20AC) (code-char #x1F600)) 'string)))
+    (is (equalp (octets #x61 #xC3 #xA9 #xE2 #x82 #xAC #xF0 #x9F #x98 #x80) (utf8-encode s)))
+    (is (string= s (utf8-decode (utf8-encode s))))))
+
+(test utf8-rejects-ill-formed
+  (dolist (bad (list (octets #xC0 #x80)             ; overlong NUL
+                     (octets #xE0 #x80 #x80)        ; overlong
+                     (octets #xED #xA0 #x80)        ; surrogate U+D800
+                     (octets #xF4 #x90 #x80 #x80)   ; above U+10FFFF
+                     (octets #xF5 #x80 #x80 #x80)   ; invalid lead
+                     (octets #x80)                  ; stray continuation
+                     (octets #xE2 #x82)))           ; truncated
+    (signals malformed-packet (utf8-decode bad))))
+
+(test utf8-nul
+  (signals malformed-packet (utf8-decode (octets #x61 #x00) :allow-nul nil))
+  (is (string= (coerce (list #\a (code-char 0)) 'string) (utf8-decode (octets #x61 #x00))))
+  (signals mqtt-error (encode-packet (make-instance 'publish-packet
+                                                    :topic (coerce (list #\a (code-char 0)) 'string)))))
+
+;;; Fixed encodings
+
+(test fixed-encodings
+  (is (equalp (octets #xC0 #x00) (encode-packet (make-instance 'pingreq-packet))))
+  (is (equalp (octets #xD0 #x00) (encode-packet (make-instance 'pingresp-packet))))
+  (is (equalp (octets #xE0 #x00) (encode-packet (make-instance 'disconnect-packet))))
+  (is (equalp (octets #xF0 #x00) (encode-packet (make-instance 'auth-packet))))
+  ;; Acks with success and no properties omit the reason code (3.4.2.1).
+  (is (equalp (octets #x40 #x02 #x00 #x07) (encode-packet (make-instance 'puback-packet :id 7))))
+  (is (equalp (octets #x62 #x02 #x00 #x07) (encode-packet (make-instance 'pubrel-packet :id 7))))
+  (is (equalp (octets #x40 #x03 #x00 #x07 #x10)
+              (encode-packet (make-instance 'puback-packet :id 7 :reason-code #x10))))
+  (is (equalp (octets #xE0 #x01 #x04)
+              (encode-packet (make-instance 'disconnect-packet :reason-code 4)))))
+
+(test minimal-connect
+  ;; CONNECT, MQTT, level 5, clean start, keep alive 60, no properties, id "a"
+  (is (equalp (octets #x10 #x0E #x00 #x04 #x4D #x51 #x54 #x54 #x05 #x02 #x00 #x3C #x00
+                      #x00 #x01 #x61)
+              (encode-packet (make-instance 'connect-packet :client-id "a")))))
+
+;;; Round trips
+
+(defun same-encoding-p (packet)
+  (multiple-value-bind (decoded wire again) (roundtrip packet)
+    (declare (ignore decoded))
+    (equalp wire again)))
+
+(test roundtrip-connect
+  (let ((p (make-instance 'connect-packet
+                          :client-id "client-1" :clean-start nil :keep-alive 30
+                          :username "user" :password (octets 1 2 3)
+                          :will-topic "will/t" :will-payload "bye" :will-qos 2 :will-retain t
+                          :will-properties '(:will-delay-interval 5 :content-type "text/plain"
+                                             :user-properties (("a" . "1")))
+                          :properties '(:session-expiry-interval 3600 :receive-maximum 10
+                                        :maximum-packet-size 1000 :topic-alias-maximum 5
+                                        :request-response-information 1
+                                        :request-problem-information 0
+                                        :authentication-method "SCRAM"
+                                        :authentication-data #(9 9)
+                                        :user-properties (("k" . "v") ("k" . "w"))))))
+    (is (same-encoding-p p))
+    (let ((d (roundtrip p)))
+      (is (string= "client-1" (connect-client-id d)))
+      (is (null (connect-clean-start d)))
+      (is (= 30 (connect-keep-alive d)))
+      (is (string= "user" (connect-username d)))
+      (is (equalp (octets 1 2 3) (connect-password d)))
+      (is (string= "will/t" (connect-will-topic d)))
+      (is (equalp (utf8-encode "bye") (connect-will-payload d)))
+      (is (= 2 (connect-will-qos d)))
+      (is (connect-will-retain d))
+      (is (= 5 (getf (connect-will-properties d) :will-delay-interval)))
+      (is (equal '(("k" . "v") ("k" . "w")) (getf (packet-properties d) :user-properties)))
+      (is (= 3600 (getf (packet-properties d) :session-expiry-interval))))))
+
+(test roundtrip-connect-password-without-username
+  ;; Allowed in MQTT v5 (3.1.2.9).
+  (let ((d (roundtrip (make-instance 'connect-packet :client-id "x" :password (octets 7)))))
+    (is (null (connect-username d)))
+    (is (equalp (octets 7) (connect-password d)))))
+
+(test roundtrip-connack
+  (let ((p (make-instance 'connack-packet
+                          :session-present t
+                          :properties '(:assigned-client-identifier "auto-1" :server-keep-alive 20
+                                        :maximum-qos 1 :retain-available 0 :topic-alias-maximum 10
+                                        :wildcard-subscription-available 0
+                                        :subscription-identifier-available 1
+                                        :shared-subscription-available 0
+                                        :response-information "resp/"
+                                        :server-reference "other:1883"
+                                        :reason-string "ok"))))
+    (is (same-encoding-p p))
+    (let ((d (roundtrip p)))
+      (is (packet-session-present d))
+      (is (= 0 (packet-reason-code d)))
+      (is (= 1 (getf (packet-properties d) :maximum-qos))))))
+
+(test roundtrip-publish
+  (let ((p (make-instance 'publish-packet
+                          :topic "a/b" :qos 2 :dup t :retain t :id 513 :payload "payload"
+                          :properties '(:payload-format-indicator 1 :message-expiry-interval 60
+                                        :content-type "text/plain" :response-topic "r/t"
+                                        :correlation-data #(1 2) :topic-alias 3
+                                        :subscription-identifiers (1 268435455)
+                                        :user-properties (("x" . "y"))))))
+    (is (same-encoding-p p))
+    (let ((d (roundtrip p)))
+      (is (string= "a/b" (packet-topic d)))
+      (is (and (packet-dup d) (packet-retain d)))
+      (is (= 2 (packet-qos d)))
+      (is (= 513 (packet-id d)))
+      (is (equalp (utf8-encode "payload") (packet-payload d)))
+      (is (equal '(1 268435455) (getf (packet-properties d) :subscription-identifiers))))))
+
+(test roundtrip-acks
+  (dolist (class '(puback-packet pubrec-packet pubrel-packet pubcomp-packet))
+    (dolist (p (list (make-instance class :id 1)
+                     (make-instance class :id 65535 :reason-code #x92)
+                     (make-instance class :id 2 :reason-code #x80
+                                            :properties '(:reason-string "no"))))
+      (is (same-encoding-p p))
+      (let ((d (roundtrip p)))
+        (is (eq class (type-of d)))
+        (is (= (packet-id p) (packet-id d)))
+        (is (= (packet-reason-code p) (packet-reason-code d)))))))
+
+(test roundtrip-subscribe
+  (let* ((p (make-instance 'subscribe-packet
+                           :id 10
+                           :properties '(:subscription-identifiers (42))
+                           :subscriptions (list (make-subscription "a/+" :qos 1 :no-local t)
+                                                (make-subscription "b/#" :qos 2
+                                                                         :retain-as-published t
+                                                                         :retain-handling 2))))
+         (d (roundtrip p)))
+    (is (same-encoding-p p))
+    (let ((s1 (first (packet-subscriptions d)))
+          (s2 (second (packet-subscriptions d))))
+      (is (string= "a/+" (subscription-filter s1)))
+      (is (subscription-no-local s1))
+      (is (= 2 (subscription-retain-handling s2)))
+      (is (subscription-retain-as-published s2)))
+    (is (equal '(42) (getf (packet-properties d) :subscription-identifiers)))))
+
+(test roundtrip-others
+  (dolist (p (list (make-instance 'suback-packet :id 3 :reason-codes '(0 1 2 #x80))
+                   (make-instance 'unsubscribe-packet :id 4 :filters '("a" "b/#"))
+                   (make-instance 'unsuback-packet :id 4 :reason-codes '(0 #x11))
+                   (make-instance 'disconnect-packet :reason-code #x8E
+                                                     :properties '(:session-expiry-interval 0
+                                                                   :server-reference "x"))
+                   (make-instance 'auth-packet :reason-code #x18
+                                               :properties '(:authentication-method "M"
+                                                             :authentication-data #(1)))))
+    (is (same-encoding-p p))))
+
+;;; Malformed input
+
+(test malformed-packets
+  ;; SUBSCRIBE must have flags 0010
+  (signals-reason (#x81) (decode-packet-octets (octets #x80 #x06 #x00 #x01 #x00 #x00 #x01 #x61)))
+  ;; reserved CONNECT flag
+  (let ((good (encode-packet (make-instance 'connect-packet :client-id "a"))))
+    (setf (aref good 9) (logior (aref good 9) 1))
+    (signals-reason (#x81) (decode-packet-octets good)))
+  ;; QoS 3
+  (signals-reason (#x81) (decode-packet-octets (octets #x36 #x03 #x00 #x01 #x61)))
+  ;; DUP on QoS 0
+  (signals-reason (#x81) (decode-packet-octets (octets #x38 #x04 #x00 #x01 #x61 #x00)))
+  ;; packet identifier 0
+  (signals-reason (#x82) (decode-packet-octets (octets #x40 #x02 #x00 #x00)))
+  ;; trailing bytes in PINGREQ
+  (signals-reason (#x81) (decode-packet-octets (octets #xC0 #x01 #x00)))
+  ;; remaining length larger than data
+  (signals-reason (#x81) (decode-packet-octets (octets #x40 #x05 #x00 #x01)))
+  ;; reserved packet type 0
+  (signals-reason (#x81) (decode-packet-octets (octets #x00 #x00)))
+  ;; SUBSCRIBE with no filters
+  (signals-reason (#x82) (decode-packet-octets (octets #x82 #x03 #x00 #x01 #x00)))
+  ;; reserved subscription option bits
+  (signals-reason (#x81) (decode-packet-octets (octets #x82 #x07 #x00 #x01 #x00 #x00 #x01 #x61 #xC0)))
+  ;; retain handling 3
+  (signals-reason (#x82) (decode-packet-octets (octets #x82 #x07 #x00 #x01 #x00 #x00 #x01 #x61 #x30))))
+
+(test malformed-properties
+  ;; Duplicate property: two session expiry intervals in DISCONNECT
+  (signals-reason (#x82) (decode-packet-octets
+                          (octets #xE0 #x0C #x00 #x0A #x11 0 0 0 1 #x11 0 0 0 2)))
+  ;; Property not valid in packet: topic alias in DISCONNECT
+  (signals-reason (#x81) (decode-packet-octets (octets #xE0 #x05 #x00 #x03 #x23 #x00 #x01)))
+  ;; Unknown property identifier
+  (signals-reason (#x81) (decode-packet-octets (octets #xE0 #x03 #x00 #x01 #x7F)))
+  ;; Receive maximum of zero in CONNACK
+  (signals-reason (#x82) (decode-packet-octets (octets #x20 #x06 #x00 #x00 #x03 #x21 #x00 #x00)))
+  ;; Property length past the end
+  (signals-reason (#x81) (decode-packet-octets (octets #xE0 #x02 #x00 #x09))))
+
+(test outgoing-property-validation
+  (signals mqtt-error (encode-packet (make-instance 'disconnect-packet
+                                                    :properties '(:topic-alias 1))))
+  (signals mqtt-error (encode-packet (make-instance 'publish-packet :topic "a"
+                                                                    :properties '(:bogus 1))))
+  (signals mqtt-error (encode-packet (make-instance 'connect-packet
+                                                    :properties '(:receive-maximum 0)))))
+
+(test unsupported-protocol-version
+  (let ((v311 (octets #x10 #x0D #x00 #x04 #x4D #x51 #x54 #x54 #x04 #x02 #x00 #x3C #x00 #x01 #x61)))
+    (handler-case (progn (decode-packet-octets v311) (fail "no error"))
+      (unsupported-protocol-version (e)
+        (is (= #x84 (error-reason-code e)))
+        (is (= 4 (mqtt5::unsupported-protocol-level e)))))))
+
+;;; Stream reading
+
+(test read-packet-from-stream
+  (let ((wire (concatenate '(vector (unsigned-byte 8))
+                           (encode-packet (make-instance 'pingreq-packet))
+                           (encode-packet (make-instance 'publish-packet :topic "t" :payload "xyz")))))
+    (flexi-like-stream-test wire)))
+
+(defun flexi-like-stream-test (wire)
+  (let ((path (format nil "~a/mqtt5-wire-~d.bin"
+                      (string-right-trim "/" (namestring (uiop:temporary-directory)))
+                      (random 100000000))))
+    (unwind-protect
+         (progn
+           (with-open-file (out path :direction :output :element-type '(unsigned-byte 8)
+                                     :if-exists :supersede)
+             (write-sequence wire out))
+           (with-open-file (in path :element-type '(unsigned-byte 8))
+             (is (typep (read-packet in) 'pingreq-packet))
+             (is (string= "t" (packet-topic (read-packet in))))
+             (is (null (read-packet in))))
+           (with-open-file (in path :element-type '(unsigned-byte 8))
+             (read-packet in)
+             (signals-reason (#x95) (read-packet in :maximum-packet-size 5))))
+      (ignore-errors (delete-file path)))))
