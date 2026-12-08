@@ -179,6 +179,11 @@ The TLS tests need `openssl` and the interop tests need `mosquitto`,
 `mosquitto_pub` and `mosquitto_sub`. Without those tools the tests are
 skipped, not failed.
 
+## Examples
+
+`examples/` has runnable programs for the client, the broker and TLS; see
+`examples/README.md`. `make examples` runs them all.
+
 ## License
 
 MIT. See LICENSE.
