@@ -87,7 +87,14 @@
       (unless chain
         (error 'mqtt5:mqtt-error :message "a TLS listener needs :certificate and :key"))
       (values
-       (apply #'pure-tls:make-tls-server-stream (usocket:socket-stream socket)
+       ;; On macOS pure-tls hands chain verification to Security.framework,
+       ;; which it always asks to evaluate the chain as a TLS *server*
+       ;; certificate. A client certificate limited to clientAuth then fails
+       ;; with "not permitted for this usage". Client certificates are always
+       ;; checked against an explicit trust store here, so use pure-tls's own
+       ;; verifier, which checks the chain for the client-auth purpose.
+       (apply #'call-with-lisp-verification
+              #'pure-tls:make-tls-server-stream (usocket:socket-stream socket)
               :context ctx
               :certificate chain
               :key key
@@ -101,6 +108,10 @@
                (when (tls-options-alpn-protocols options)
                  (list :alpn-protocols (tls-options-alpn-protocols options)))))
        :full-duplex))))
+
+(defun call-with-lisp-verification (function &rest args)
+  (let ((pure-tls:*use-macos-keychain* nil))
+    (apply function args)))
 
 (defun client-trust-store (backend options ctx)
   (cached backend (list options :client-trust-store)

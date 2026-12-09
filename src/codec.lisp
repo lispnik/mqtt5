@@ -337,9 +337,16 @@ MAXIMUM-PACKET-SIZE."
         (violation #x95 "incoming packet of ~d bytes exceeds the maximum of ~d"
                    (+ 1 (varint-size len) len) maximum-packet-size))
       (let ((body (make-octets len)))
-        (let ((got (read-sequence body stream)))
-          (when (< got len)
-            (error 'connection-lost :message "end of stream inside packet")))
+        ;; READ-SEQUENCE may return early without being at end of file:
+        ;; pure-tls returns what it has when the next TLS record has not
+        ;; arrived yet, which happens with any body larger than one record.
+        ;; Only a read that makes no progress is the end of the stream.
+        (let ((got 0))
+          (loop while (< got len)
+                do (let ((pos (read-sequence body stream :start got)))
+                     (when (= pos got)
+                       (error 'connection-lost :message "end of stream inside packet"))
+                     (setf got pos))))
         (decode-packet (ash b1 -4) (logand b1 #x0F) body)))))
 
 (defun write-packet (packet stream)
