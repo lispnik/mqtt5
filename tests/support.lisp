@@ -219,3 +219,48 @@ TLS listener that requires client certificates."
          (ignore-errors (uiop:terminate-process ,proc))
          (ignore-errors (uiop:wait-process ,proc))
          (ignore-errors (delete-file ,conf))))))
+
+;;; A binary input stream whose READ-SEQUENCE returns early
+
+;;; READ-SEQUENCE on an SBCL fd-stream blocks until the sequence is full, so a
+;;; socket or a file never shows READ-PACKET a short read. A TLS stream does:
+;;; pure-tls returns what it has when the next record has not arrived. This
+;;; stream does the same deterministically, handing out at most CHUNK octets
+;;; for each READ-SEQUENCE call.
+
+#+sbcl
+(defclass short-read-stream (sb-gray:fundamental-binary-input-stream)
+  ((data :initarg :data :reader short-read-data)
+   (pos :initform 0 :accessor short-read-pos)
+   (chunk :initarg :chunk :reader short-read-chunk)))
+
+#+sbcl
+(defmethod stream-element-type ((stream short-read-stream))
+  '(unsigned-byte 8))
+
+#+sbcl
+(defmethod sb-gray:stream-read-byte ((stream short-read-stream))
+  (let ((data (short-read-data stream))
+        (pos (short-read-pos stream)))
+    (cond ((< pos (length data))
+           (setf (short-read-pos stream) (1+ pos))
+           (aref data pos))
+          (t :eof))))
+
+#+sbcl
+(defmethod sb-gray:stream-read-sequence ((stream short-read-stream) seq
+                                         &optional (start 0) end)
+  (let* ((data (short-read-data stream))
+         (pos (short-read-pos stream))
+         (count (min (short-read-chunk stream)
+                     (- (or end (length seq)) start)
+                     (- (length data) pos))))
+    (replace seq data :start1 start :end1 (+ start count) :start2 pos)
+    (setf (short-read-pos stream) (+ pos count))
+    (+ start count)))
+
+#+sbcl
+(defun make-short-read-stream (octets chunk)
+  "A binary input stream over OCTETS whose READ-SEQUENCE transfers at most
+CHUNK octets per call."
+  (make-instance 'short-read-stream :data octets :chunk chunk))

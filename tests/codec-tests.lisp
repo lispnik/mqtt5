@@ -273,3 +273,55 @@
              (read-packet in)
              (signals-reason (#x95) (read-packet in :maximum-packet-size 5))))
       (ignore-errors (delete-file path)))))
+
+;;; READ-SEQUENCE may return before the sequence is full without the stream
+;;; being at its end, as pure-tls does when the next TLS record has not arrived.
+;;; READ-PACKET must keep reading until the body is complete.
+
+#+sbcl
+(test read-packet-short-reads
+  (let* ((payload (let ((v (make-array 1000 :element-type '(unsigned-byte 8))))
+                    (dotimes (i (length v) v) (setf (aref v i) (mod i 251)))))
+         (wire (concatenate '(vector (unsigned-byte 8))
+                            (encode-packet (make-instance 'publish-packet
+                                                          :topic "a/b" :payload payload))
+                            (encode-packet (make-instance 'pingreq-packet)))))
+    (dolist (chunk '(1 7 300 100000))
+      (let* ((in (make-short-read-stream wire chunk))
+             (packet (read-packet in)))
+        (is (typep packet 'publish-packet) "chunk ~d" chunk)
+        (is (string= "a/b" (packet-topic packet)))
+        (is (equalp payload (packet-payload packet)) "chunk ~d" chunk)
+        ;; Nothing was consumed past the first packet.
+        (is (typep (read-packet in) 'pingreq-packet))
+        ;; A clean end of stream at a packet boundary.
+        (is (null (read-packet in)))))))
+
+#+sbcl
+(test read-packet-truncated-body
+  (let ((wire (encode-packet (make-instance 'publish-packet
+                                            :topic "a/b"
+                                            :payload (make-array 1000 :element-type '(unsigned-byte 8)
+                                                                      :initial-element 1)))))
+    ;; The stream ends part way through the body, on and off a chunk boundary:
+    ;; one byte short, mid-body, and two body bytes after the 3-byte fixed header.
+    (dolist (chunk '(1 7 300 100000))
+      (dolist (cut (list 1 300 (- (length wire) 5)))
+        (signals connection-lost
+          (read-packet (make-short-read-stream (subseq wire 0 (- (length wire) cut)) chunk)))))
+    ;; The stream ends after the fixed header, before any of the body.
+    (signals connection-lost (read-packet (make-short-read-stream (subseq wire 0 3) 7)))
+    (is (null (read-packet (make-short-read-stream (octets) 7))))))
+
+#+sbcl
+(test read-packet-grows-body
+  ;; A body larger than the initial buffer is read whole as the buffer grows.
+  (let* ((payload (let ((a (make-array 200000 :element-type '(unsigned-byte 8))))
+                    (dotimes (i (length a) a) (setf (aref a i) (mod i 251)))))
+         (wire (encode-packet (make-instance 'publish-packet :topic "a/b" :payload payload)))
+         (packet (read-packet (make-short-read-stream wire 7000))))
+    (is (equalp payload (packet-payload packet))))
+  ;; A fixed header claiming the largest remaining length, with nothing after
+  ;; it, is an end of stream rather than a 256 MB allocation.
+  (signals connection-lost
+    (read-packet (make-short-read-stream (octets #x30 #xFF #xFF #xFF #x7F) 7))))

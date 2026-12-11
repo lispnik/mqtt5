@@ -324,6 +324,9 @@ return the four fixed-header flag bits."))
 ;;; ------------------------------------------------------------------
 ;;; Stream I/O
 
+(defconstant +initial-body-size+ 65536
+  "Octets READ-PACKET allocates for a body before any of it has arrived.")
+
 (defun read-packet (stream &key maximum-packet-size)
   "Read and decode one packet from binary STREAM. Returns NIL on a clean end of
 file at a packet boundary. Signals CONNECTION-LOST on EOF within a packet and
@@ -336,17 +339,24 @@ MAXIMUM-PACKET-SIZE."
                  (> (+ 1 (varint-size len) len) maximum-packet-size))
         (violation #x95 "incoming packet of ~d bytes exceeds the maximum of ~d"
                    (+ 1 (varint-size len) len) maximum-packet-size))
-      (let ((body (make-octets len)))
+      ;; The remaining length comes from the peer, so the body buffer starts
+      ;; small and grows only as bytes actually arrive: a fixed header alone
+      ;; cannot make us allocate up to 256 MB.
+      (let ((body (make-octets (min len +initial-body-size+)))
+            (got 0))
         ;; READ-SEQUENCE may return early without being at end of file:
         ;; pure-tls returns what it has when the next TLS record has not
         ;; arrived yet, which happens with any body larger than one record.
         ;; Only a read that makes no progress is the end of the stream.
-        (let ((got 0))
-          (loop while (< got len)
-                do (let ((pos (read-sequence body stream :start got)))
-                     (when (= pos got)
-                       (error 'connection-lost :message "end of stream inside packet"))
-                     (setf got pos))))
+        (loop while (< got len)
+              do (when (= got (length body))
+                   (let ((bigger (make-octets (min len (* 2 (length body))))))
+                     (replace bigger body)
+                     (setf body bigger)))
+                 (let ((pos (read-sequence body stream :start got)))
+                   (when (= pos got)
+                     (error 'connection-lost :message "end of stream inside packet"))
+                   (setf got pos)))
         (decode-packet (ash b1 -4) (logand b1 #x0F) body)))))
 
 (defun write-packet (packet stream)

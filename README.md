@@ -164,7 +164,7 @@ How each backend is driven:
 
 ## Tests
 
-`make test` runs 426 checks:
+`make test` runs 462 checks:
 
 - **Codec:** every packet type, malformed input, UTF-8 edge cases and property
   rules.
