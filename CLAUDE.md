@@ -22,11 +22,19 @@ sbcl --non-interactive --eval '(asdf:load-system "mqtt5/tests")' \
 # One test, by its (test NAME ...) symbol
 sbcl --non-interactive --eval '(asdf:load-system "mqtt5/tests")' \
      --eval '(uiop:quit (if (fiveam:run! (quote mqtt5/tests::operation-timeout)) 0 1))'
+
+# Every program in examples/; each starts its own broker on a free port (tls.lisp needs openssl)
+make examples
+
+# One example
+sbcl --non-interactive --load examples/pubsub.lisp
 ```
 
 There is no separate lint or build step; loading the system compiles it. Treat new compiler warnings as failures.
 
-The TLS tests need `openssl` on the PATH (they generate a throwaway PKI in the temp directory), and the interop tests need `mosquitto`, `mosquitto_pub` and `mosquitto_sub`. When a tool is missing those tests are skipped, not failed, so a green run does not mean they ran.
+The examples exercise the public API, so a public API change should keep `make examples` running.
+
+The TLS tests need `openssl` on the PATH (they generate a throwaway PKI in the temp directory), and the interop tests need `mosquitto`, `mosquitto_pub` and `mosquitto_sub`. When a tool is missing those tests are skipped, not failed, so a green run does not mean they ran. On macOS, `brew install mosquitto` provides all three (the `mosquitto` binary lands in `/opt/homebrew/sbin`).
 
 ## Architecture
 
@@ -52,6 +60,11 @@ Transport rules that the client and broker both rely on:
 - Only the reader thread calls `transport-close`, after its loop ends. Other threads call `transport-shutdown` to wake it.
 
 The core never references cl+ssl or pure-tls symbols. Keep it that way so `mqtt5` loads without either.
+
+Pitfalls:
+
+- `read-sequence` on a TLS stream may return short without being at EOF: pure-tls returns what it has when the next TLS record has not arrived, which happens with any body over one record (~16 KB). `read-packet` loops until the body is complete and treats only a read that makes no progress as end of stream. Any new code reading from a transport stream must do the same.
+- On macOS, pure-tls delegates chain verification to Security.framework and always evaluates with the TLS *server* policy, so clientAuth-only client certificates are rejected ("not permitted for this usage", surfaced as a `tls-certificate-error` with an empty message, alert 42). The pure-tls backend's `tls-backend-server-stream` therefore binds `pure-tls:*use-macos-keychain*` to NIL around the server handshake (`call-with-lisp-verification`), so pure-tls's own verifier checks client certificates against the listener's trust store. This works around an upstream bug (pure-tls 20260726); remove it once upstream passes the client-auth purpose through.
 
 ### Client threading
 
