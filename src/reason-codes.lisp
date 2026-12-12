@@ -65,3 +65,54 @@
 
 (defun known-reason-code-p (code)
   (and (assoc code +reason-codes+) t))
+
+;;; Which reason codes each packet type may carry. A sender MUST use one of
+;;; these (MQTT-3.4.2-1, MQTT-3.5.2-1, MQTT-3.6.2-1, MQTT-3.7.2-1,
+;;; MQTT-3.14.2-1, MQTT-3.15.2-1; sections 3.2.2.2, 3.9.3 and 3.11.3 for
+;;; CONNACK, SUBACK and UNSUBACK). DISCONNECT lists the codes for both
+;;; directions, since the decoder does not know which side it is on.
+
+(defparameter +packet-reason-codes+
+  '((:connack #x00 #x80 #x81 #x82 #x83 #x84 #x85 #x86 #x87 #x88 #x89 #x8A #x8C
+              #x90 #x95 #x97 #x99 #x9A #x9B #x9C #x9D #x9F)
+    (:puback #x00 #x10 #x80 #x83 #x87 #x90 #x91 #x97 #x99)
+    (:pubrec #x00 #x10 #x80 #x83 #x87 #x90 #x91 #x97 #x99)
+    (:pubrel #x00 #x92)
+    (:pubcomp #x00 #x92)
+    (:suback #x00 #x01 #x02 #x80 #x83 #x87 #x8F #x91 #x97 #x9E #xA1 #xA2)
+    (:unsuback #x00 #x11 #x80 #x83 #x87 #x8F #x91)
+    (:disconnect #x00 #x04 #x80 #x81 #x82 #x83 #x87 #x89 #x8B #x8C #x8D #x8E #x8F
+                 #x90 #x93 #x94 #x95 #x96 #x97 #x98 #x99 #x9A #x9B #x9C #x9D #x9E
+                 #x9F #xA0 #xA1 #xA2)
+    (:auth #x00 #x18 #x19)))
+
+(defun valid-reason-code-p (code packet-kind)
+  "True if CODE is a reason code a PACKET-KIND packet may carry."
+  (and (member code (rest (assoc packet-kind +packet-reason-codes+))) t))
+
+(defun check-reason-code (code packet-kind)
+  "Return CODE if PACKET-KIND may carry it. Otherwise signal INVALID-REASON-CODE,
+with restarts ACCEPT-REASON-CODE (return CODE anyway) and USE-VALUE (return
+another code instead)."
+  (if (valid-reason-code-p code packet-kind)
+      code
+      (restart-case
+          (error 'invalid-reason-code
+                 :code code :packet-kind packet-kind
+                 :message (format nil "reason code 0x~2,'0x is not valid in ~a"
+                                  code packet-kind))
+        (accept-reason-code ()
+          :report (lambda (s) (format s "Accept reason code 0x~2,'0x as received." code))
+          code)
+        (use-value (new-code)
+          :report "Use a different reason code."
+          :interactive (lambda ()
+                         (format *query-io* "Reason code: ")
+                         (finish-output *query-io*)
+                         (list (eval (read *query-io*))))
+          new-code))))
+
+(defun accept-reason-code (&optional condition)
+  "Invoke the ACCEPT-REASON-CODE restart: keep the reason code of an
+INVALID-REASON-CODE as received."
+  (invoke-restart (find-restart 'accept-reason-code condition)))

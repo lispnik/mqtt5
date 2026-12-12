@@ -95,6 +95,37 @@ The client also handles:
 - Disconnects: `disconnect` takes a reason code and can change the session
   expiry.
 
+### Restarts
+
+Some client errors have restarts, so a handler (or you, in the debugger) can
+recover. Each restart has a function of the same name that takes the
+condition, so it can be passed straight to `handler-bind`:
+
+| Signalled by | Condition | Restart |
+| --- | --- | --- |
+| `message-payload-string` | `invalid-utf8` | `use-replacement-character` (U+FFFD for each invalid byte), `use-value` |
+| any operation's timeout | `mqtt-timeout` | `continue-waiting` (optionally for a given number of seconds) |
+| `publish` above the server's maximum QoS | `operation-failed` (`#x9B`) | `downgrade-qos` |
+| `publish` with retain the server does not support | `operation-failed` (`#x9A`) | `publish-without-retain` |
+| `publish` with a property it may not send | `invalid-publish-property` | `drop-property` |
+| `connect`, any error | | `retry-connect` |
+| `connect` refused with `#x9C`/`#x9D` and a Server Reference | `connection-refused` | `use-server-reference` |
+
+```lisp
+;; Forward a message: its subscription identifiers are the protocol's to set.
+(handler-bind ((mqtt5:invalid-publish-property #'mqtt5:drop-property))
+  (mqtt5:publish c "archive/in" (mqtt5:message-payload m)
+                 :properties (mqtt5:message-properties m)))
+
+;; Follow a server redirect (4.11).
+(handler-bind ((mqtt5:connection-refused #'mqtt5:use-server-reference))
+  (mqtt5:connect c))
+```
+
+Timeouts are signalled without holding the client's lock, so the client keeps
+running while a handler or the debugger decides. An operation that timed out
+stays registered, so a late acknowledgement still completes it.
+
 ## Broker
 
 ```lisp
@@ -138,6 +169,24 @@ Supported:
 - **Protocol errors:** CONNACK/DISCONNECT reason codes for errors. MQTT 3.1.1
   clients are refused with a 3.1.1-format CONNACK they can read.
 
+A packet carrying a reason code its type does not allow (a PUBACK with `#x92`,
+say) is a protocol error. Decoding signals `invalid-reason-code`, a
+`protocol-error` with readers `invalid-reason-code-code` and
+`invalid-reason-code-packet-kind`. The client and broker answer it with
+DISCONNECT `#x82`. When you call `read-packet` or `decode-packet-octets`
+yourself, two restarts are available:
+
+```lisp
+(handler-bind ((mqtt5:invalid-reason-code #'mqtt5:accept-reason-code)) ; keep it
+  (mqtt5:decode-packet-octets octets))
+(handler-bind ((mqtt5:invalid-reason-code (lambda (c) (declare (ignore c))
+                                            (use-value #x80))))           ; replace it
+  (mqtt5:decode-packet-octets octets))
+```
+
+`valid-reason-code-p` tells whether a packet kind (`:puback`, `:suback`, ...)
+may carry a code.
+
 Sessions and retained messages are kept in memory. There is no persistence
 across broker restarts, no WebSocket transport and no bridging.
 
@@ -164,9 +213,9 @@ How each backend is driven:
 
 ## Tests
 
-`make test` runs 462 checks:
+`make test` runs 566 checks:
 
-- **Codec:** every packet type, malformed input, UTF-8 edge cases and property
+- **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.
 - **Topics:** matching, including the `$` rules, and the subscription trie.
 - **Broker features:** end to end through the client and through raw sockets.

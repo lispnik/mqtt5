@@ -978,10 +978,12 @@ listeners."
 
 (defmacro with-broker ((var &rest args) &body body)
   "Create and start a broker, run BODY, and stop it."
-  `(let ((,var (make-broker ,@args)))
-     (start-broker ,var)
-     (unwind-protect (progn ,@body)
-       (stop-broker ,var))))
+  (multiple-value-bind (decls forms) (split-declarations body)
+    `(let ((,var (make-broker ,@args)))
+       ,@decls
+       (start-broker ,var)
+       (unwind-protect (progn ,@forms)
+         (stop-broker ,var)))))
 
 (defun broker-listener-port (broker &optional (index 0))
   "The local port of the INDEXth listener (useful with port 0)."

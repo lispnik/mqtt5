@@ -35,6 +35,24 @@
 (test connect-to-closed-port
   (signals error (connect (make-client :host "127.0.0.1" :port (free-port) :connect-timeout 2))))
 
+(test connect-timeout-is-not-a-read-timeout
+  ;; The connect timeout bounds only connecting. An idle connection is bounded
+  ;; by keep alive (3.1.2.10), so a quiet minute must not drop the client.
+  (with-test-broker ()
+    (with-test-client (c :client-id "idle" :connect-timeout 1 :keep-alive 60)
+      (sleep 2.5)
+      (is (connectedp c))
+      (is (eq :done (progn (publish c "t" "x" :qos 1) :done))))))
+
+(test with-macros-accept-declarations
+  ;; Leading declarations belong to the variable WITH-BROKER and WITH-CLIENT
+  ;; bind, as with LET; they must not end up evaluated as forms.
+  (is (eq :ok (with-broker (b :listeners '((:host "127.0.0.1" :port 0)))
+                (declare (ignorable b))
+                (with-client (c :host "127.0.0.1" :port (broker-listener-port b) :client-id "decl")
+                  (declare (ignorable c))
+                  :ok)))))
+
 (test auto-reconnect-resumes-session
   (with-test-broker ()
     (let ((connects 0))
@@ -219,3 +237,153 @@
         (is (= #x98 (condition-reason-code reason)))
         (is (string= "bye" (getf (condition-properties reason) :reason-string)))
         (disconnect c)))))
+
+;;; Restarts
+
+(test payload-invalid-utf8-restarts
+  ;; "a", a stray 0xFF, "b", then a truncated three-byte sequence.
+  (let ((m (make-message :topic "t" :payload (octets #x61 #xFF #x62 #xE2 #x82)))
+        (r (code-char #xFFFD)))
+    (signals invalid-utf8 (message-payload-string m))
+    (is (string= (coerce (list #\a r #\b r r) 'string)
+                 (handler-bind ((invalid-utf8 #'use-replacement-character))
+                   (message-payload-string m))))
+    (is (string= "?" (handler-bind ((invalid-utf8 (lambda (c) (use-value "?" c))))
+                       (message-payload-string m))))
+    ;; An encoded surrogate (ED A0 80) is three invalid bytes; valid input is
+    ;; untouched by the replacement mode.
+    (is (string= (coerce (list r r r) 'string)
+                 (utf8-decode (octets #xED #xA0 #x80) :replacement r)))
+    (is (string= "héllo" (utf8-decode (utf8-encode "héllo") :replacement r)))
+    (is (string= "ok" (message-payload-string (make-message :topic "t" :payload "ok"))))))
+
+(test continue-waiting-restart
+  ;; The PUBACK arrives after the timeout; CONTINUE-WAITING still gets it.
+  (with-fake-server (port s)
+      (progn (fake-accept s)
+             (let ((p (read-packet s)))
+               (sleep 1)
+               (write-packet (make-instance 'puback-packet :id (packet-id p)) s))
+             (loop (read-packet s)))
+    (let ((c (make-client :host "127.0.0.1" :port port :keep-alive 0))
+          (timeouts 0))
+      (connect c)
+      (is (eql 0 (handler-bind ((mqtt-timeout (lambda (e)
+                                                (incf timeouts)
+                                                (continue-waiting e 3))))
+                   (publish c "x" "y" :qos 1 :timeout 0.3))))
+      (is (= 1 timeouts))
+      (disconnect c))))
+
+(test continue-waiting-request
+  ;; A slow responder: the request times out, and waiting on still matches
+  ;; the late response to the request.
+  (with-test-broker ()
+    (with-test-client (svc :client-id "slow-service"
+                           :on-message (lambda (c m)
+                                         (sleep 1)
+                                         (publish c (message-property m :response-topic) "late"
+                                                  :qos 1 :wait nil
+                                                  :properties (list :correlation-data
+                                                                    (message-property
+                                                                     m :correlation-data)))))
+      (subscribe svc "svc/slow" :qos 1)
+      (with-test-client (c :client-id "patient")
+        (let ((reply (handler-bind ((mqtt-timeout (lambda (e) (continue-waiting e 5))))
+                       (request c "svc/slow" "hi" :timeout 0.3))))
+          (is (string= "late" (message-payload-string reply))))))))
+
+(test publish-limit-restarts
+  (with-test-broker (:maximum-qos 1 :retain-available nil)
+    (with-test-client (c :client-id "limited")
+      (subscribe c "t" :qos 1)
+      (signals operation-failed (publish c "t" "x" :qos 2))
+      (signals operation-failed (publish c "t" "x" :retain t))
+      ;; DOWNGRADE-QOS publishes at the server's maximum QoS 1.
+      (handler-bind ((operation-failed #'downgrade-qos))
+        (publish c "t" "downgraded" :qos 2))
+      (let ((m (receive-message c :timeout 5)))
+        (is (string= "downgraded" (message-payload-string m)))
+        (is (= 1 (message-qos m))))
+      ;; PUBLISH-WITHOUT-RETAIN drops the flag.
+      (handler-bind ((operation-failed #'publish-without-retain))
+        (publish c "t" "unretained" :qos 1 :retain t))
+      (let ((m (receive-message c :timeout 5)))
+        (is (string= "unretained" (message-payload-string m)))
+        (is (not (message-retain m))))
+      (is (= 0 (broker-retained-count *broker*))))))
+
+(test drop-property-restart
+  ;; Republishing a received message's properties: its subscription
+  ;; identifiers are the protocol's to set (3.3.4).
+  (with-test-broker ()
+    (with-test-client (c :client-id "forwarder")
+      (subscribe c "in" :qos 1 :subscription-identifier 7)
+      (subscribe c "out" :qos 1)
+      (publish c "in" "x" :qos 1 :properties '(:content-type "text/plain"))
+      (let* ((m (receive-message c :timeout 5))
+             (props (message-properties m)))
+        (is (equal '(7) (getf props :subscription-identifiers)))
+        (handler-case (publish c "out" "x" :qos 1 :properties props)
+          (invalid-publish-property (e)
+            (is (eq :subscription-identifiers (invalid-publish-property-name e)))))
+        (handler-bind ((invalid-publish-property #'drop-property))
+          (publish c "out" "forwarded" :qos 1 :properties props))
+        (let ((f (receive-message c :timeout 5)))
+          (is (string= "out" (message-topic f)))
+          (is (string= "forwarded" (message-payload-string f)))
+          (is (string= "text/plain" (message-property f :content-type)))
+          (is (null (message-property f :subscription-identifiers))))))))
+
+(test retry-connect-restart
+  ;; Nothing listens at first; the handler starts a broker and retries.
+  (let* ((port (free-port))
+         (c (make-client :host "127.0.0.1" :port port :client-id "retrier" :connect-timeout 2))
+         (broker nil)
+         (failures 0))
+    (unwind-protect
+         (handler-bind ((error (lambda (e)
+                                 (incf failures)
+                                 (unless broker
+                                   (setf broker (make-broker
+                                                 :listeners `((:host "127.0.0.1" :port ,port))))
+                                   (start-broker broker))
+                                 (retry-connect e))))
+           (connect c)
+           (is (connectedp c))
+           (is (= 1 failures)))
+      (ignore-errors (disconnect c))
+      (when broker (stop-broker broker)))))
+
+(test use-server-reference-restart
+  (with-test-broker ()
+    ;; A server that says "use another server" (0x9C) and names our broker.
+    (let ((reference (format nil "127.0.0.1:~d" *port*)))
+      (with-fake-server (port s)
+          (fake-accept s :reason-code #x9C :properties (list :server-reference reference))
+        (let ((c (make-client :host "127.0.0.1" :port port :client-id "redirected" :keep-alive 0)))
+          (handler-bind ((connection-refused #'use-server-reference))
+            (connect c))
+          (is (connectedp c))
+          (is (eql 1 (broker-session-count *broker*)))
+          (disconnect c)))))
+  ;; Without a Server Reference the restart is not offered.
+  (with-test-broker (:authenticate (constantly #x87))
+    (handler-case
+        (handler-bind ((connection-refused
+                         (lambda (e)
+                           (is (null (find-restart 'use-server-reference e)))
+                           (is (find-restart 'retry-connect e)))))
+          (connect (test-client :client-id "refused")))
+      (connection-refused () nil))))
+
+(test parse-server-reference
+  (flet ((p (s) (multiple-value-list (parse-server-reference s))))
+    (is (equal '("broker" nil) (p "broker")))
+    (is (equal '("broker" 1884) (p "broker:1884")))
+    (is (equal '("::1" 1885) (p "[::1]:1885")))
+    (is (equal '("::1" nil) (p "[::1]")))
+    (is (equal '("::1" nil) (p "::1")))
+    (is (equal '("a" 1) (p "a:1 b:2")))
+    (signals mqtt-error (p "host:port"))
+    (signals mqtt-error (p ""))))

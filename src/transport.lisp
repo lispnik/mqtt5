@@ -152,8 +152,11 @@ binary TLS stream and the IO mode."))
 (defun open-transport (host port &key tls (connect-timeout 30))
   "Connect to HOST:PORT, with TLS if TLS is true (T, a TLS-OPTIONS, or a plist
 of MAKE-TLS-OPTIONS arguments)."
+  ;; :CONNECTION-TIMEOUT, not :TIMEOUT: usocket also makes :TIMEOUT the
+  ;; stream's read timeout, which would drop any connection idle for longer
+  ;; than CONNECT-TIMEOUT even though keep alive is what bounds idleness.
   (let ((sock (usocket:socket-connect host port :element-type 'octet
-                                                :timeout connect-timeout
+                                                :connection-timeout connect-timeout
                                                 :nodelay t))
         (ok nil))
     (unwind-protect

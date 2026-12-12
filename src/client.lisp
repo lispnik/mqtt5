@@ -256,16 +256,28 @@ are in use."
     (notify client)))
 
 (defun wait-op (client op timeout)
-  "Wait for OP to finish. Returns its result or signals its error."
-  (let* ((timeout (or timeout (client-operation-timeout client)))
-         (deadline (and timeout (+ (now) timeout))))
-    (with-client-lock (client)
-      (loop until (op-done op)
-            do (let ((remaining (and deadline (- deadline (now)))))
-                 (when (and remaining (<= remaining 0))
-                   (error 'mqtt-timeout :operation (op-kind op)))
-                 (bt:condition-wait (client-cv client) (client-lock client)
-                                    :timeout (if remaining (min remaining 1) 1)))))
+  "Wait for OP to finish. Returns its result or signals its error. On timeout
+signals MQTT-TIMEOUT with the restart CONTINUE-WAITING; the operation stays
+registered meanwhile, so a late acknowledgement still completes it."
+  (let ((timeout (or timeout (client-operation-timeout client))))
+    (loop
+      (let* ((deadline (and timeout (+ (now) timeout)))
+             (done (with-client-lock (client)
+                     (loop until (op-done op)
+                           do (let ((remaining (and deadline (- deadline (now)))))
+                                (when (and remaining (<= remaining 0))
+                                  (return))
+                                (bt:condition-wait (client-cv client) (client-lock client)
+                                                   :timeout (if remaining (min remaining 1) 1))))
+                     (op-done op))))
+        (when done (return))
+        ;; Signalled without the client lock, so a handler or the debugger
+        ;; can take its time without stalling the reader thread.
+        (restart-case (error 'mqtt-timeout :operation (op-kind op))
+          (continue-waiting (&optional seconds)
+            :report (lambda (s)
+                      (format s "Keep waiting for the ~(~a~)." (op-kind op)))
+            (when seconds (setf timeout seconds))))))
     (if (op-error op)
         (error (op-error op))
         (op-result op))))
@@ -493,7 +505,42 @@ the connection."
   (when (connectedp client)
     (error 'mqtt-error :message "client is already connected"))
   (setf (client-stopping client) nil)
-  (%connect client))
+  (loop
+    (restart-case (return-from connect (%connect client))
+      (retry-connect ()
+        :report (lambda (s)
+                  (format s "Connect to ~a:~d again." (client-host client)
+                          (client-effective-port client))))
+      (use-server-reference (reference)
+        :test condition-server-reference
+        :report (lambda (s) (format s "Connect to the server the broker referred us to."))
+        :interactive (lambda ()
+                       (format *query-io* "Server reference (host[:port]): ")
+                       (finish-output *query-io*)
+                       (list (read-line *query-io*)))
+        (multiple-value-bind (host port) (parse-server-reference reference)
+          (setf (slot-value client 'host) host)
+          (when port (setf (slot-value client 'port) port)))))))
+
+(defun parse-server-reference (reference)
+  "The host and port (or NIL) of the first entry in a space separated Server
+Reference (4.11): host, host:port, [IPv6] or [IPv6]:port."
+  (let* ((ref (let ((s (string-trim " " reference)))
+                (subseq s 0 (or (position #\Space s) (length s)))))
+         (close (and (plusp (length ref)) (char= (char ref 0) #\[) (position #\] ref)))
+         (colon (if close
+                    (and (< (1+ close) (length ref)) (char= (char ref (1+ close)) #\:)
+                         (1+ close))
+                    (and (= 1 (count #\: ref)) (position #\: ref)))))
+    (when (zerop (length ref))
+      (error 'mqtt-error :message "empty server reference"))
+    (values (cond (close (subseq ref 1 close))
+                  (colon (subseq ref 0 colon))
+                  (t ref))
+            (and colon
+                 (or (parse-integer ref :start (1+ colon) :junk-allowed t)
+                     (error 'mqtt-error
+                            :message (format nil "bad port in server reference ~s" reference)))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Connection loss and reconnection
@@ -772,13 +819,28 @@ the connection."
 ;;; Public operations
 
 (defun check-publish-properties (properties)
-  (loop for (k v) on properties by #'cddr
-        do (unless (property-allowed-p k :publish)
-             (error 'mqtt-error :message (format nil "property ~s is not valid in PUBLISH" k)))
-           (when (member k '(:topic-alias :subscription-identifiers))
-             (error 'mqtt-error :message (format nil "property ~s is managed by the protocol" k)))
-           (when (and (eq k :response-topic) (not (valid-topic-name-p v)))
-             (error 'mqtt-error :message "response topic must be a valid topic name"))))
+  "Return PROPERTIES after checking each may be sent in a PUBLISH. A bad one
+signals INVALID-PUBLISH-PROPERTY with the restart DROP-PROPERTY, which leaves
+it out."
+  (flet ((bad (name control &rest args)
+           (error 'invalid-publish-property :name name
+                                            :message (apply #'format nil control args))))
+    (loop for (k v) on properties by #'cddr
+          when (restart-case
+                   (progn
+                     (unless (property-allowed-p k :publish)
+                       (bad k "property ~s is not valid in PUBLISH" k))
+                     ;; A received message's properties may carry these
+                     ;; (3.3.4), so republishing one trips this check.
+                     (when (member k '(:topic-alias :subscription-identifiers))
+                       (bad k "property ~s is managed by the protocol" k))
+                     (when (and (eq k :response-topic) (not (valid-topic-name-p v)))
+                       (bad k "response topic must be a valid topic name"))
+                     t)
+                 (drop-property ()
+                   :report (lambda (s) (format s "Publish without the ~s property." k))
+                   nil))
+            append (list k v))))
 
 (defun publish (client topic payload &key (qos 0) retain properties (wait t) timeout)
   "Publish PAYLOAD (octets, a string, or NIL) to TOPIC.
@@ -795,21 +857,34 @@ sent after reconnection."
   (check-qos qos)
   (unless (valid-topic-name-p topic)
     (error 'mqtt-error :message (format nil "invalid topic name ~s" topic)))
-  (check-publish-properties properties)
+  (setf properties (check-publish-properties properties))
+  ;; The server's limits from CONNACK (3.2.2.3.4, 3.2.2.3.5). Checked outside
+  ;; the client lock so a handler or the debugger does not stall the client.
+  (multiple-value-bind (known maximum-qos retain-available)
+      (with-client-lock (client)
+        (values (client-ever-connected client)
+                (client-server-maximum-qos client)
+                (client-server-retain-available client)))
+    (when (and known (> qos maximum-qos))
+      (restart-case
+          (error 'operation-failed :operation :publish :reason-code #x9B
+                                   :properties (list :reason-string
+                                                     (format nil "server maximum QoS is ~d"
+                                                             maximum-qos)))
+        (downgrade-qos ()
+          :report (lambda (s) (format s "Publish at QoS ~d, the server's maximum." maximum-qos))
+          (setf qos maximum-qos))))
+    (when (and retain known (not retain-available))
+      (restart-case (error 'operation-failed :operation :publish :reason-code #x9A)
+        (publish-without-retain ()
+          :report "Publish without the retain flag."
+          (setf retain nil)))))
   (when (and (getf properties :correlation-data))
     (setf properties (list* :correlation-data (payload-octets (getf properties :correlation-data))
                             (plist-remove properties :correlation-data))))
   (let ((packet (make-instance 'publish-packet :topic topic :qos qos :retain (and retain t)
                                                :payload (payload-octets payload)
                                                :properties properties)))
-    (with-client-lock (client)
-      (when (and (client-ever-connected client) (> qos (client-server-maximum-qos client)))
-        (error 'operation-failed :operation :publish :reason-code #x9B
-                                 :properties (list :reason-string
-                                                   (format nil "server maximum QoS is ~d"
-                                                           (client-server-maximum-qos client)))))
-      (when (and retain (client-ever-connected client) (not (client-server-retain-available client)))
-        (error 'operation-failed :operation :publish :reason-code #x9A)))
     (if (zerop qos)
         (progn
           (unless (connectedp client) (error 'not-connected))
@@ -978,17 +1053,23 @@ automatically. Returns the response MESSAGE."
     (with-client-lock (client)
       (register-op client op)
       (setf (gethash key (client-requests client)) op))
-    (handler-bind ((error (lambda (e)
-                            (declare (ignore e))
-                            (with-client-lock (client)
-                              (remhash key (client-requests client))))))
-      (publish client topic payload
-                     :qos qos
-                     :properties (list* :response-topic response-topic
-                                        :correlation-data correlation
-                                        properties)
-                     :timeout timeout)
-      (wait-op client op timeout))))
+    ;; Forget the request only if we leave without a response: a handler may
+    ;; choose CONTINUE-WAITING on a timeout, and the response must still match.
+    (let ((ok nil))
+      (unwind-protect
+           (multiple-value-prog1
+               (progn
+                 (publish client topic payload
+                          :qos qos
+                          :properties (list* :response-topic response-topic
+                                             :correlation-data correlation
+                                             properties)
+                          :timeout timeout)
+                 (wait-op client op timeout))
+             (setf ok t))
+        (unless ok
+          (with-client-lock (client)
+            (remhash key (client-requests client))))))))
 
 (defun disconnect (client &key (reason-code 0) session-expiry-interval user-properties
                                reason-string)
@@ -1031,7 +1112,9 @@ SESSION-EXPIRY-INTERVAL changes how long the server keeps the session."
 
 (defmacro with-client ((var &rest args) &body body)
   "Create and connect a client, run BODY, and disconnect."
-  `(let ((,var (make-client ,@args)))
-     (connect ,var)
-     (unwind-protect (progn ,@body)
-       (disconnect ,var))))
+  (multiple-value-bind (decls forms) (split-declarations body)
+    `(let ((,var (make-client ,@args)))
+       ,@decls
+       (connect ,var)
+       (unwind-protect (progn ,@forms)
+         (disconnect ,var)))))

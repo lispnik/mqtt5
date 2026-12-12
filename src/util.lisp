@@ -25,6 +25,14 @@
 (defun now ()
   (/ (get-internal-real-time) internal-time-units-per-second))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun split-declarations (body)
+    "Split BODY into its leading DECLARE forms and the rest, for WITH- macros
+whose body should accept declarations as LET's does."
+    (let ((decls (loop while (and (consp (first body)) (eq (first (first body)) 'declare))
+                       collect (pop body))))
+      (values decls body))))
+
 ;;; Logging. *LOG-FUNCTION* is NIL (silent) or a function of
 ;;; (LEVEL FORMAT-CONTROL &REST ARGS), LEVEL one of :DEBUG :INFO :WARN :ERROR.
 

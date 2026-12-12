@@ -15,6 +15,22 @@
    #:malformed-packet
    #:protocol-error
    #:unsupported-protocol-version
+   #:invalid-reason-code
+   #:invalid-reason-code-code
+   #:invalid-reason-code-packet-kind
+   #:accept-reason-code
+   #:invalid-utf8
+   #:invalid-publish-property
+   #:invalid-publish-property-name
+   ;; Restarts
+   #:use-replacement-character
+   #:continue-waiting
+   #:downgrade-qos
+   #:publish-without-retain
+   #:drop-property
+   #:retry-connect
+   #:use-server-reference
+   #:condition-server-reference
    #:error-reason-code
    #:error-message
    #:connection-refused
@@ -31,6 +47,7 @@
    ;; Reason codes
    #:reason-code-description
    #:reason-code-error-p
+   #:valid-reason-code-p
    ;; UTF-8
    #:utf8-encode
    #:utf8-decode
@@ -50,7 +67,7 @@
    #:subscription #:make-subscription #:subscription-filter #:subscription-qos
    #:subscription-no-local #:subscription-retain-as-published
    #:subscription-retain-handling
-   #:encode-packet #:decode-packet #:read-packet #:write-packet
+   #:encode-packet #:decode-packet #:decode-packet-octets #:read-packet #:write-packet
    ;; Topics
    #:valid-topic-name-p
    #:valid-topic-filter-p

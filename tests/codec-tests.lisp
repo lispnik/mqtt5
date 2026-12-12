@@ -152,15 +152,17 @@
 
 (test roundtrip-acks
   (dolist (class '(puback-packet pubrec-packet pubrel-packet pubcomp-packet))
-    (dolist (p (list (make-instance class :id 1)
-                     (make-instance class :id 65535 :reason-code #x92)
-                     (make-instance class :id 2 :reason-code #x80
-                                            :properties '(:reason-string "no"))))
-      (is (same-encoding-p p))
-      (let ((d (roundtrip p)))
-        (is (eq class (type-of d)))
-        (is (= (packet-id p) (packet-id d)))
-        (is (= (packet-reason-code p) (packet-reason-code d)))))))
+    ;; An error code each packet type allows: PUBREL and PUBCOMP have only 0x92.
+    (let ((failure (if (member class '(pubrel-packet pubcomp-packet)) #x92 #x91)))
+      (dolist (p (list (make-instance class :id 1)
+                       (make-instance class :id 65535 :reason-code failure)
+                       (make-instance class :id 2 :reason-code failure
+                                              :properties '(:reason-string "no"))))
+        (is (same-encoding-p p))
+        (let ((d (roundtrip p)))
+          (is (eq class (type-of d)))
+          (is (= (packet-id p) (packet-id d)))
+          (is (= (packet-reason-code p) (packet-reason-code d))))))))
 
 (test roundtrip-subscribe
   (let* ((p (make-instance 'subscribe-packet
@@ -325,3 +327,132 @@
   ;; it, is an end of stream rather than a 256 MB allocation.
   (signals connection-lost
     (read-packet (make-short-read-stream (octets #x30 #xFF #xFF #xFF #x7F) 7))))
+
+;;; Reason codes a packet type does not allow are a protocol error, with
+;;; restarts to accept them or substitute another code.
+
+(test invalid-reason-codes
+  ;; PUBACK 0x92 (PUBREL/PUBCOMP only), PUBREL 0x80, SUBACK 0x03, UNSUBACK
+  ;; 0x01, CONNACK 0x04, DISCONNECT 0x01 and AUTH 0x80 are all invalid.
+  (dolist (wire (list (octets #x40 #x03 #x00 #x01 #x92)
+                      (octets #x62 #x03 #x00 #x01 #x80)
+                      (octets #x90 #x04 #x00 #x01 #x00 #x03)
+                      (octets #xB0 #x04 #x00 #x01 #x00 #x01)
+                      (octets #x20 #x03 #x00 #x04 #x00)
+                      (octets #xE0 #x01 #x01)
+                      (octets #xF0 #x01 #x80)))
+    (signals-reason (#x82) (decode-packet-octets wire))
+    (signals invalid-reason-code (decode-packet-octets wire)))
+  (handler-case (decode-packet-octets (octets #x40 #x03 #x00 #x01 #x92))
+    (invalid-reason-code (e)
+      (is (= #x92 (invalid-reason-code-code e)))
+      (is (eq :puback (invalid-reason-code-packet-kind e)))))
+  ;; Every PUBACK and DISCONNECT reason code the specification lists decodes.
+  (dolist (code '(#x00 #x10 #x80 #x83 #x87 #x90 #x91 #x97 #x99))
+    (is (= code (packet-reason-code (decode-packet-octets (octets #x40 #x03 #x00 #x01 code))))))
+  (dolist (code '(#x00 #x04 #x80 #x81 #x82 #x83 #x87 #x89 #x8B #x8C #x8D #x8E #x8F
+                  #x90 #x93 #x94 #x95 #x96 #x97 #x98 #x99 #x9A #x9B #x9C #x9D #x9E
+                  #x9F #xA0 #xA1 #xA2))
+    (is (= code (packet-reason-code (decode-packet-octets (octets #xE0 #x01 code))))))
+  (is (valid-reason-code-p #x92 :pubcomp))
+  (is (not (valid-reason-code-p #x04 :connack))))
+
+(test invalid-reason-code-restarts
+  ;; ACCEPT-REASON-CODE keeps the code as received.
+  (let ((p (handler-bind ((invalid-reason-code #'accept-reason-code))
+             (decode-packet-octets (octets #x40 #x03 #x00 #x07 #x92)))))
+    (is (typep p 'puback-packet))
+    (is (= 7 (packet-id p)))
+    (is (= #x92 (packet-reason-code p))))
+  ;; USE-VALUE substitutes another, here for one code in a SUBACK list.
+  (let ((p (handler-bind ((invalid-reason-code (lambda (c)
+                                                 (declare (ignore c))
+                                                 (use-value #x80))))
+             (decode-packet-octets (octets #x90 #x05 #x00 #x01 #x00 #x01 #x03)))))
+    (is (equal '(1 #x80) (packet-reason-codes p))))
+  ;; Through READ-PACKET as well.
+  (let ((p (handler-bind ((invalid-reason-code #'accept-reason-code))
+             (read-packet (make-short-read-stream (octets #xF0 #x01 #x80) 1)))))
+    (is (= #x80 (packet-reason-code p)))))
+
+;;; Fuzzing. Mutated encodings of valid packets must decode to a packet or
+;;; signal MQTT-PROTOCOL-VIOLATION or CONNECTION-LOST, never anything else,
+;;; and whatever decodes must re-encode to a fixpoint.
+
+(defun fuzz-corpus ()
+  (mapcar #'encode-packet
+          (list (make-instance 'connect-packet
+                               :client-id "c" :username "u" :password (octets 1)
+                               :will-topic "w" :will-payload "p" :will-qos 1
+                               :will-properties '(:will-delay-interval 5 :user-properties (("a" . "1")))
+                               :properties '(:session-expiry-interval 10 :receive-maximum 5
+                                             :authentication-method "M" :authentication-data #(9)))
+                (make-instance 'connack-packet :session-present t
+                                               :properties '(:assigned-client-identifier "x"
+                                                             :maximum-qos 1 :reason-string "ok"))
+                (make-instance 'publish-packet :topic "a/b" :qos 2 :id 7 :payload "payload"
+                                               :properties '(:content-type "t" :correlation-data #(1)
+                                                             :topic-alias 3
+                                                             :subscription-identifiers (1 300)))
+                (make-instance 'puback-packet :id 1 :reason-code #x10
+                                              :properties '(:reason-string "r"))
+                (make-instance 'pubrel-packet :id 2)
+                (make-instance 'subscribe-packet
+                               :id 3 :properties '(:subscription-identifiers (42))
+                               :subscriptions (list (make-subscription "a/+" :qos 1 :no-local t)
+                                                    (make-subscription "$share/g/b/#" :qos 2)))
+                (make-instance 'suback-packet :id 3 :reason-codes '(0 1 #x80))
+                (make-instance 'unsubscribe-packet :id 4 :filters '("a" "b/#"))
+                (make-instance 'unsuback-packet :id 4 :reason-codes '(0 #x11))
+                (make-instance 'pingreq-packet)
+                (make-instance 'disconnect-packet :reason-code #x8E
+                                                  :properties '(:server-reference "s"))
+                (make-instance 'auth-packet :reason-code #x18
+                                            :properties '(:authentication-method "M")))))
+
+(defun fuzz-mutate (wire corpus)
+  (let ((l (coerce wire 'list)))
+    (dotimes (_ (1+ (random 4)))
+      (let* ((n (length l))
+             (i (random (1+ n))))
+        (setf l (case (random 6)
+                  (0 (if (< i n) (progn (setf (nth i l) (logxor (nth i l) (ash 1 (random 8)))) l) l))
+                  (1 (if (< i n) (progn (setf (nth i l) (random 256)) l) l))
+                  (2 (append (subseq l 0 i) (list (random 256)) (subseq l i)))
+                  (3 (if (< i n) (append (subseq l 0 i) (subseq l (1+ i))) l))
+                  (4 (subseq l 0 i))
+                  (t (append (subseq l 0 i)
+                             (let ((o (coerce (nth (random (length corpus)) corpus) 'list)))
+                               (subseq o (random (1+ (length o)))))))))))
+    ;; Mostly rewrite the remaining length to fit, so mutations reach the
+    ;; body decoders rather than stopping at the framing.
+    (when (and (> (length l) 1) (< (random 10) 8))
+      (let ((body (nthcdr (1+ (loop for k from 1 below (min 5 (length l))
+                                    while (logbitp 7 (nth k l)) finally (return k)))
+                          l))
+            (buf (make-obuf)))
+        (put-varint buf (length body))
+        (setf l (append (list (first l)) (coerce (obuf-octets buf) 'list) body))))
+    (coerce l '(simple-array (unsigned-byte 8) (*)))))
+
+#+sbcl
+(test codec-fuzz
+  (let ((*random-state* (sb-ext:seed-random-state 20261211))
+        (corpus (fuzz-corpus))
+        (failures '()))
+    (dotimes (i 20000)
+      (let ((input (fuzz-mutate (nth (random (length corpus)) corpus) corpus)))
+        (flet ((fail-on (what c)
+                 (push (format nil "~a on ~a: ~a" what (hex input) c) failures)))
+          (handler-case
+              (progn
+                (handler-case (read-packet (make-short-read-stream input (1+ (random 64))))
+                  ((or mqtt-protocol-violation connection-lost) () nil))
+                (let ((p (handler-case (decode-packet-octets input)
+                           (mqtt-protocol-violation () nil))))
+                  (when p
+                    (let ((wire (encode-packet p)))
+                      (unless (equalp wire (encode-packet (decode-packet-octets wire)))
+                        (fail-on "re-encoding is not a fixpoint" (type-of p)))))))
+            (error (c) (fail-on (type-of c) c))))))
+    (is (null failures) "~{~a~%~}" (subseq failures 0 (min 5 (length failures))))))

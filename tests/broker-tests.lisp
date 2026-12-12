@@ -272,6 +272,16 @@
         (is (typep p 'disconnect-packet))
         (is (= #x82 (packet-reason-code p)))))))
 
+(test broker-rejects-invalid-reason-code
+  ;; 0x92 is not a PUBACK reason code (MQTT-3.4.2-1): a protocol error.
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-connect s :client-id "raw")
+      (raw-send s (make-instance 'puback-packet :id 1 :reason-code #x92))
+      (let ((p (raw-read s)))
+        (is (typep p 'disconnect-packet))
+        (is (= #x82 (packet-reason-code p)))))))
+
 (test client-topic-aliases
   (with-test-broker (:topic-alias-maximum 4)
     (with-test-client (sub :client-id "sub")

@@ -12,7 +12,7 @@
                 #:make-tnode #:trie-insert #:trie-remove #:trie-match #:tnode-empty-p
                 #:client-transport #:transport-io-mode #:transport-shutdown
                 #:broker-connections #:conn-client-id #:conn-transport
-                #:with-broker-lock)
+                #:with-broker-lock #:parse-server-reference)
   (:export #:run-tests))
 
 (in-package #:mqtt5/tests)

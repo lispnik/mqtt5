@@ -28,11 +28,24 @@
             (length (message-payload m)))))
 
 (defun message-payload-string (message)
-  "The payload decoded as UTF-8."
-  (utf8-decode (message-payload message)
-               :error-function (lambda (control &rest args)
-                                 (error 'mqtt-error
-                                        :message (apply #'format nil control args)))))
+  "The payload decoded as UTF-8. Signals INVALID-UTF8 if it is not well formed,
+with the restarts USE-REPLACEMENT-CHARACTER and USE-VALUE."
+  (let ((payload (message-payload message)))
+    (restart-case
+        (utf8-decode payload
+                     :error-function (lambda (control &rest args)
+                                       (error 'invalid-utf8
+                                              :message (apply #'format nil control args))))
+      (use-replacement-character ()
+        :report "Decode the payload with U+FFFD in place of invalid bytes."
+        (utf8-decode payload :replacement (code-char #xFFFD)))
+      (use-value (string)
+        :report "Return a string instead."
+        :interactive (lambda ()
+                       (format *query-io* "String: ")
+                       (finish-output *query-io*)
+                       (list (read-line *query-io*)))
+        string))))
 
 (defun message-property (message name)
   (getf (message-properties message) name))
