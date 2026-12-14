@@ -106,6 +106,13 @@ are loaded once."
        mode))))
 
 (defmethod mqtt5::tls-backend-peer-certificate ((backend cl+ssl-backend) stream)
-  (ignore-errors (cl+ssl:ssl-stream-x509-certificate stream)))
+  ;; SSL_get1_peer_certificate: we own a reference and must free it.
+  (let ((cert (cl+ssl:ssl-stream-x509-certificate stream)))
+    (unless (or (null cert) (cffi:null-pointer-p cert))
+      (unwind-protect
+           (mqtt5::make-peer-certificate
+            (cl+ssl:certificate-subject-common-names cert)
+            (coerce (cl+ssl:certificate-fingerprint cert :sha256) 'mqtt5::octets))
+        (cl+ssl:x509-free cert)))))
 
 (mqtt5:register-tls-backend :cl+ssl (make-instance 'cl+ssl-backend))

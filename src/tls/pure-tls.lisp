@@ -122,6 +122,10 @@
                        :message "no CA certificates to verify client certificates")))))
 
 (defmethod mqtt5::tls-backend-peer-certificate ((backend pure-tls-backend) stream)
-  (ignore-errors (pure-tls:tls-peer-certificate stream)))
+  (let ((cert (pure-tls:tls-peer-certificate stream)))
+    (when cert
+      (mqtt5::make-peer-certificate
+       (pure-tls:certificate-subject-common-names cert)
+       (coerce (pure-tls:certificate-fingerprint cert :sha256) 'mqtt5::octets)))))
 
 (mqtt5:register-tls-backend :pure-tls (make-instance 'pure-tls-backend))

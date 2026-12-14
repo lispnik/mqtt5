@@ -539,3 +539,132 @@
         (is (wait-until (lambda () reason)))
         (is (= #x8B (condition-reason-code reason)))
         (ignore-errors (disconnect c))))))
+
+;;; Hooks, in-process subscribers and administration
+
+(test hooks-see-connection
+  (let ((seen '()))
+    (with-test-broker (:authenticate
+                       (lambda (id user pass)
+                         (declare (ignore user pass))
+                         (push (list :auth id (connection-peer-address *connection*)
+                                     (integerp (connection-peer-port *connection*))
+                                     (connection-peer-certificate *connection*))
+                               seen)
+                         t)
+                       :authorize-publish
+                       (lambda (id user topic qos retain)
+                         (declare (ignore user qos retain))
+                         (push (list :pub id topic (connection-client-id *connection*)) seen)
+                         t))
+      (with-test-client (c :client-id "hooked")
+        (publish c "t/1" "x" :qos 1)))
+    (is (equal '((:auth "hooked" "127.0.0.1" t nil)
+                 (:pub "hooked" "t/1" "hooked"))
+               (reverse seen)))))
+
+(test notification-hooks
+  (let ((events '()) (lock (bt:make-lock)))
+    (flet ((note (e) (bt:with-lock-held (lock) (push e events))))
+      (with-test-broker (:on-connect
+                         (lambda (conn)
+                           (note (list :connect (connection-client-id conn)
+                                       (eq conn *connection*)
+                                       (integerp (connection-connected-at conn)))))
+                         :on-publish
+                         (lambda (conn m)
+                           (note (list :publish (connection-client-id conn) (message-topic m)
+                                       (message-payload-string m))))
+                         :on-disconnect
+                         (lambda (conn) (note (list :disconnect (connection-client-id conn)))))
+        (with-test-client (c :client-id "watched")
+          (publish c "t/1" "hello" :qos 1))
+        (is (wait-until (lambda () (bt:with-lock-held (lock) (= 3 (length events))))))
+        (is (equal '((:connect "watched" t t)
+                     (:publish "watched" "t/1" "hello")
+                     (:disconnect "watched"))
+                   (reverse events)))))))
+
+(test hook-errors-are-contained
+  (with-test-broker (:on-connect (lambda (conn) (declare (ignore conn)) (error "boom")))
+    (with-test-client (c :client-id "c")
+      (is (connectedp c))
+      (is (null (publish c "t" "x" :qos 0))))))
+
+(test broker-subscribe-in-process
+  (with-test-broker ()
+    (let ((got '()) (lock (bt:make-lock)))
+      (broker-publish *broker* "s/retained" "old" :retain t)
+      (let ((sub (broker-subscribe *broker* "s/#"
+                                   (lambda (m)
+                                     (bt:with-lock-held (lock)
+                                       (push (message-payload-string m) got))))))
+        (with-test-client (c :client-id "p")
+          ;; A local subscriber counts as a match, so no 0x10 (3.4.2.1).
+          (is (eql 0 (publish c "s/a" "one" :qos 1)))
+          (broker-publish *broker* "s/b" "two")
+          (publish c "other" "ignored" :qos 1)
+          (is (wait-until (lambda () (bt:with-lock-held (lock) (= 3 (length got))))))
+          (is (equal '("old" "one" "two") (reverse got)))
+          (is-true (broker-unsubscribe *broker* sub))
+          (is (null (broker-unsubscribe *broker* sub)))
+          (is (eql #x10 (publish c "s/c" "three" :qos 1)))
+          (sleep 0.2)
+          (is (= 3 (length got))))))
+    (signals mqtt-error (broker-subscribe *broker* "a/#/b" #'identity))
+    (signals mqtt-error (broker-subscribe *broker* "$share/g/a" #'identity))))
+
+(test broker-admin
+  (with-test-broker ()
+    (let ((reason nil))
+      (with-test-client (a :client-id "a" :session-expiry-interval 300)
+        (let ((b (test-client :client-id "b" :session-expiry-interval 300
+                              :on-disconnect (lambda (c e) (declare (ignore c)) (setf reason e)))))
+          (connect b)
+          (is (equal '("a" "b") (mapcar #'connection-client-id (broker-clients *broker*))))
+          (is (equal '("a" "b") (broker-session-ids *broker*)))
+          ;; Disconnecting keeps the session.
+          (is-true (broker-disconnect-client *broker* "b"))
+          (is (wait-until (lambda () reason)))
+          (is (typep reason 'disconnected-by-server))
+          (is (= #x98 (condition-reason-code reason)))
+          (is (wait-until (lambda () (equal '("a") (mapcar #'connection-client-id
+                                                           (broker-clients *broker*))))))
+          (is (equal '("a" "b") (broker-session-ids *broker*)))
+          (is (null (broker-disconnect-client *broker* "b")))
+          ;; Deleting a session of a disconnected client.
+          (is-true (broker-delete-session *broker* "b"))
+          (is (equal '("a") (broker-session-ids *broker*)))
+          (is (null (broker-delete-session *broker* "nobody")))
+          ;; Deleting the session of a connected client disconnects it.
+          (is-true (broker-delete-session *broker* "a"))
+          (is (wait-until (lambda () (null (broker-session-ids *broker*)))))
+          (is (wait-until (lambda () (not (connectedp a))))))))
+    (broker-publish *broker* "r/2" "two" :retain t)
+    (broker-publish *broker* "r/1" "one" :retain t)
+    (broker-publish *broker* "q" "q" :retain t)
+    (broker-publish *broker* "$x/y" "sys" :retain t)
+    (is (equal '("q" "r/1" "r/2") (mapcar #'message-topic (broker-retained-messages *broker*))))
+    (is (equal '("one" "two") (payloads (broker-retained-messages *broker* "r/+"))))
+    (is (= 2 (broker-clear-retained *broker* "r/#")))
+    (is (equal '("q") (mapcar #'message-topic (broker-retained-messages *broker*))))
+    (is (equal '("$x/y") (mapcar #'message-topic (broker-retained-messages *broker* "$x/#"))))))
+
+(test broker-send-queue-limit
+  (with-test-broker (:max-send-queue 5)
+    (with-raw-connection (s)
+      (raw-connect s :client-id "slow")
+      (raw-send s (make-instance 'subscribe-packet :id 1
+                                 :subscriptions (list (make-subscription "big"))))
+      (raw-read s)
+      ;; The subscriber stops reading; its socket buffers fill, then its queue.
+      (with-test-client (p :client-id "p")
+        (let ((payload (make-array 65536 :element-type '(unsigned-byte 8) :initial-element 1))
+              (max 0))
+          (dotimes (i 300)
+            (publish p "big" payload)
+            (let ((conn (broker-conn-for *broker* "slow")))
+              (when conn (setf max (max max (mailbox-count (conn-outbox conn)))))))
+          (publish p "barrier" "x" :qos 1)
+          (is (<= max 5) "send queue grew to ~d" max)
+          (is (connectedp p)))))))

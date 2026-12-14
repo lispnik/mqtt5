@@ -144,3 +144,37 @@ or NIL."
                        (is (= 200 received) "~a client <-> ~a broker concurrent: ~d/200"
                            client server received)))
                 (disconnect c))))))))
+
+(defun openssl-fingerprint (file)
+  "FILE's SHA-256 certificate fingerprint as octets, computed by openssl."
+  (let* ((out (uiop:run-program (list "openssl" "x509" "-in" (namestring file) "-noout"
+                                      "-fingerprint" "-sha256")
+                                :output :string))
+         (hex (remove #\: (subseq out (1+ (position #\= out)))))
+         (hex (string-trim '(#\Space #\Newline #\Return) hex)))
+    (coerce (loop for i below (length hex) by 2
+                  collect (parse-integer hex :start i :end (+ i 2) :radix 16))
+            '(simple-array (unsigned-byte 8) (*)))))
+
+(test hooks-see-client-certificate
+  (if (not (ensure-pki))
+      (skip "openssl is not available")
+      (let ((expected (openssl-fingerprint (pki-file "client.crt"))))
+        (dolist (server '(:cl+ssl :pure-tls))
+          (let ((seen nil))
+            (with-broker (b :listeners (list (list :host "127.0.0.1" :port 0
+                                                   :tls (server-tls server :verify :required)))
+                            :authenticate (lambda (id user pass)
+                                            (declare (ignore id user pass))
+                                            (setf seen (connection-peer-certificate *connection*))
+                                            t))
+              (let ((*port* (broker-listener-port b)))
+                (dolist (client '(:cl+ssl :pure-tls))
+                  (setf seen nil)
+                  (is (equal "secure" (tls-roundtrip client :cert t)))
+                  (is (typep seen 'peer-certificate) "~a broker, ~a client" server client)
+                  (when seen
+                    (is (equal '("mqtt5-client") (peer-certificate-common-names seen)))
+                    (is (equalp expected (peer-certificate-fingerprint seen))
+                        "~a broker: fingerprint ~a" server
+                        (hex (peer-certificate-fingerprint seen))))))))))))

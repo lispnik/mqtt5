@@ -103,8 +103,18 @@ binary TLS stream and the IO mode (:FULL-DUPLEX or :POLLED)."))
   (:documentation "Perform a server TLS handshake over usocket SOCKET. Returns the
 binary TLS stream and the IO mode."))
 
+(defstruct (peer-certificate (:constructor make-peer-certificate (common-names fingerprint)))
+  "The TLS peer's certificate, in a form independent of the TLS backend."
+  (common-names '() :read-only t)   ; subject common names, strings
+  (fingerprint nil :read-only t))   ; SHA-256 of the DER encoding, octets
+
+(defmethod print-object ((c peer-certificate) stream)
+  (print-unreadable-object (c stream :type t)
+    (format stream "~{~a~^, ~}" (peer-certificate-common-names c))))
+
 (defgeneric tls-backend-peer-certificate (backend stream)
-  (:documentation "The peer certificate object, if any.")
+  (:documentation "The peer's certificate as a PEER-CERTIFICATE, or NIL if it
+presented none.")
   (:method (backend stream) (declare (ignore backend stream)) nil))
 
 ;;; ------------------------------------------------------------------
@@ -131,6 +141,12 @@ binary TLS stream and the IO mode."))
            (let ((addr (usocket:get-peer-address sock)))
              (if (vectorp addr) (usocket:vector-quad-to-dotted-quad addr) addr))
            (usocket:get-peer-port sock))))
+
+(defun transport-peer-certificate (transport)
+  "The TLS peer's PEER-CERTIFICATE, or NIL (plain TCP, or no certificate)."
+  (let ((backend (transport-tls-backend transport)))
+    (and backend
+         (ignore-errors (tls-backend-peer-certificate backend (transport-stream transport))))))
 
 (defun make-tcp-socket-transport (sock)
   (make-instance 'transport :socket sock :stream (usocket:socket-stream sock)

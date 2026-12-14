@@ -74,7 +74,7 @@ Pitfalls:
 
 ### Client threading
 
-Each connected client has a reader thread (dispatches packets, owns closing the transport), a keepalive thread, a delivery thread (runs `:on-message`, then sends the acknowledgement, so acks leave in arrival order), and a reconnect thread while reconnecting. All client state is guarded by the client's lock. Lock order is always client lock, then transport send lock.
+Each connected client has a reader thread (dispatches packets, owns closing the transport), a keepalive thread, a delivery thread (runs `:on-message`, then sends the acknowledgement, so acks leave in arrival order), and a reconnect thread while reconnecting. All client state is guarded by the client's lock. Lock order is always ack lock (which orders `receive-message` acknowledgements against the delivery thread), then client lock, then transport send lock.
 
 QoS 1/2 publishes, subscribes, unsubscribes, re-authentication and requests are tracked as operation objects keyed by packet identifier; blocking calls wait on the operation, and `:wait nil` returns it.
 

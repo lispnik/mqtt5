@@ -36,7 +36,11 @@ whose body should accept declarations as LET's does."
 ;;; Logging. *LOG-FUNCTION* is NIL (silent) or a function of
 ;;; (LEVEL FORMAT-CONTROL &REST ARGS), LEVEL one of :DEBUG :INFO :WARN :ERROR.
 
-(defvar *log-function* nil)
+(defvar *log-function* nil
+  "NIL, or a function of (LEVEL FORMAT-CONTROL &REST ARGS) that the client and
+broker call to log, LEVEL being one of :DEBUG :INFO :WARN :ERROR. They log from
+their own threads, which do not see a LET binding of this variable: set it
+with SETF.")
 
 (defun log-event (level control &rest args)
   (let ((fn *log-function*))

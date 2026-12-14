@@ -221,13 +221,15 @@ signal. Anything else, or taking over five seconds, is noted as a finding."
 ;;; Broker
 
 (defvar *broker-errors* '()
-  "Logged errors that are not MQTT-ERRORs: the broker hit a Lisp error.")
+  "Errors the broker logged that are neither MQTT-ERRORs nor I/O errors (a
+peer resetting its connection): the broker hit a Lisp error.")
 (defvar *broker-errors-lock* (bt:make-lock "fuzz log"))
 
 (defun record-broker-errors (level control &rest args)
   (declare (ignore level))
   (dolist (a args)
-    (when (and (typep a 'error) (not (typep a 'mqtt-error)))
+    (when (and (typep a 'error)
+               (not (typep a '(or mqtt-error stream-error usocket:socket-error))))
       (bt:with-lock-held (*broker-errors-lock*)
         (push (format nil "~a: ~a (~a)" (type-of a) a (apply #'format nil control args))
               *broker-errors*)))))
@@ -314,8 +316,15 @@ neither closed the connection nor answered although they were complete frames."
       (error () :ok))))
 
 (defun run-broker ()
-  (let ((*log-function* #'record-broker-errors)
-        (hangs '())
+  ;; Set globally: the broker logs from its own threads, which do not see a
+  ;; LET binding made here.
+  (let ((saved-log-function *log-function*))
+    (setf *log-function* #'record-broker-errors)
+    (unwind-protect (run-broker-sessions)
+      (setf *log-function* saved-log-function))))
+
+(defun run-broker-sessions ()
+  (let ((hangs '())
         (watcher-lost nil)
         (healthy t))
     (with-test-broker ()
