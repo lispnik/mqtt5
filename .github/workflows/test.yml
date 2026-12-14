@@ -31,7 +31,7 @@ jobs:
       # From the release's SHA256SUMS.
       OCICL_SHA256: a395043d1fe9cdb946a9434340b5965889ad7c8f99e42ce2cebc32038cf692e5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install openssl and mosquitto
         run: |
@@ -65,7 +65,7 @@ jobs:
           "$HOME/.local/bin/ocicl" setup > "$HOME/.sbclrc"
 
       - name: Cache dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ocicl
           key: ocicl-${{ runner.os }}-${{ hashFiles('ocicl.csv') }}
