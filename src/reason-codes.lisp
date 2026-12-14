@@ -111,8 +111,3 @@ another code instead)."
                          (finish-output *query-io*)
                          (list (eval (read *query-io*))))
           new-code))))
-
-(defun accept-reason-code (&optional condition)
-  "Invoke the ACCEPT-REASON-CODE restart: keep the reason code of an
-INVALID-REASON-CODE as received."
-  (invoke-restart (find-restart 'accept-reason-code condition)))

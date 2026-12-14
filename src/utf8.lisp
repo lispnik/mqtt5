@@ -55,12 +55,34 @@ ALLOW-NUL."
                 (incf i 4))))
     out))
 
+(defun utf8-maximal-subpart (octets i end)
+  "The length of the maximal subpart of the ill-formed sequence at OCTETS[I]:
+the lead byte plus the continuation bytes that could still begin a well-formed
+sequence, by the ranges of Unicode Table 3-7. At least 1."
+  (let* ((b (aref octets i))
+         (length (cond ((<= #xC2 b #xDF) 2)
+                       ((<= #xE0 b #xEF) 3)
+                       ((<= #xF0 b #xF4) 4)
+                       (t 1)))
+         ;; The second byte's range is narrower after these lead bytes, which
+         ;; rules out overlong forms, surrogates and code points past U+10FFFF.
+         (low (case b (#xE0 #xA0) (#xF0 #x90) (t #x80)))
+         (high (case b (#xED #x9F) (#xF4 #x8F) (t #xBF)))
+         (k 1))
+    (loop while (and (< k length)
+                     (< (+ i k) end)
+                     (let ((c (aref octets (+ i k))))
+                       (if (= k 1) (<= low c high) (<= #x80 c #xBF))))
+          do (incf k))
+    k))
+
 (defun utf8-decode (octets &key (start 0) (end (length octets)) (allow-nul t)
                                 (error-function #'malformed) replacement)
   "Decode UTF-8 OCTETS[START,END) strictly. Invalid input calls ERROR-FUNCTION
 with a format control and arguments (by default signalling MALFORMED-PACKET),
-unless REPLACEMENT is a character: then each byte that does not start a valid
-sequence decodes as REPLACEMENT."
+unless REPLACEMENT is a character: then each maximal subpart of an invalid
+sequence decodes as one REPLACEMENT, as Unicode recommends (chapter 3, U+FFFD
+substitution of maximal subparts)."
   (let ((out (make-string (- end start)))
         (n 0)
         (i start))
@@ -109,11 +131,11 @@ sequence decodes as REPLACEMENT."
                            (setf (char out n) (code-char c))
                            (incf n)
                            t))
-                 ;; Invalid sequence with a REPLACEMENT: replace its first
-                 ;; byte and resynchronize on the next.
+                 ;; Invalid sequence with a REPLACEMENT: replace its maximal
+                 ;; subpart and resynchronize after it.
                  (setf (char out n) replacement)
                  (incf n)
-                 (incf i))))
+                 (incf i (utf8-maximal-subpart octets i end)))))
     (if (= n (length out))
         out
         (subseq out 0 n))))

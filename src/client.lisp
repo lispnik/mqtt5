@@ -498,29 +498,48 @@ in their original order (4.4)."
         (handler-case (funcall fn client session-present)
           (error (e) (log-event :error "on-connect handler: ~a" e)))))))
 
+(defparameter +max-server-redirects+ 5
+  "How many Server References (4.11) CONNECT follows through
+USE-SERVER-REFERENCE before it stops offering the restart.")
+
 (defun connect (client)
   "Connect CLIENT to its broker. Returns the client and whether the server
 resumed an existing session. Signals CONNECTION-REFUSED if the server rejects
-the connection."
+the connection, with the restart RETRY-CONNECT, and USE-SERVER-REFERENCE when
+the refusal names another server."
   (when (connectedp client)
     (error 'mqtt-error :message "client is already connected"))
   (setf (client-stopping client) nil)
-  (loop
-    (restart-case (return-from connect (%connect client))
-      (retry-connect ()
-        :report (lambda (s)
-                  (format s "Connect to ~a:~d again." (client-host client)
-                          (client-effective-port client))))
-      (use-server-reference (reference)
-        :test condition-server-reference
-        :report (lambda (s) (format s "Connect to the server the broker referred us to."))
-        :interactive (lambda ()
-                       (format *query-io* "Server reference (host[:port]): ")
-                       (finish-output *query-io*)
-                       (list (read-line *query-io*)))
-        (multiple-value-bind (host port) (parse-server-reference reference)
-          (setf (slot-value client 'host) host)
-          (when port (setf (slot-value client 'port) port)))))))
+  (let ((tried (list (cons (client-host client) (client-effective-port client)))))
+    (labels ((target (reference)
+               ;; A reference without a port means that server's default port.
+               (multiple-value-bind (host port) (parse-server-reference reference)
+                 (cons host (or port (if (client-tls client) 8883 1883)))))
+             (redirect-allowed-p (condition)
+               ;; Never revisit a server, so two servers referring to each
+               ;; other cannot keep us going round, and cap the hops.
+               (let* ((reference (condition-server-reference condition))
+                      (target (and reference (ignore-errors (target reference)))))
+                 (and target
+                      (<= (length tried) +max-server-redirects+)
+                      (not (member target tried :test #'equal))))))
+      (loop
+        (restart-case (return-from connect (%connect client))
+          (retry-connect ()
+            :report (lambda (s)
+                      (format s "Connect to ~a:~d again." (client-host client)
+                              (client-effective-port client))))
+          (use-server-reference (reference)
+            :test redirect-allowed-p
+            :report (lambda (s) (format s "Connect to the server the broker referred us to."))
+            :interactive (lambda ()
+                           (format *query-io* "Server reference (host[:port]): ")
+                           (finish-output *query-io*)
+                           (list (read-line *query-io*)))
+            (destructuring-bind (host . port) (target reference)
+              (push (cons host port) tried)
+              (setf (slot-value client 'host) host
+                    (slot-value client 'port) port))))))))
 
 (defun parse-server-reference (reference)
   "The host and port (or NIL) of the first entry in a space separated Server
@@ -532,15 +551,24 @@ Reference (4.11): host, host:port, [IPv6] or [IPv6]:port."
                     (and (< (1+ close) (length ref)) (char= (char ref (1+ close)) #\:)
                          (1+ close))
                     (and (= 1 (count #\: ref)) (position #\: ref)))))
-    (when (zerop (length ref))
-      (error 'mqtt-error :message "empty server reference"))
-    (values (cond (close (subseq ref 1 close))
-                  (colon (subseq ref 0 colon))
-                  (t ref))
-            (and colon
-                 (or (parse-integer ref :start (1+ colon) :junk-allowed t)
-                     (error 'mqtt-error
-                            :message (format nil "bad port in server reference ~s" reference)))))))
+    (flet ((bad (why)
+             (error 'mqtt-error
+                    :message (format nil "~a in server reference ~s" why reference))))
+      (when (zerop (length ref)) (bad "no server"))
+      (when (and close (< (1+ close) (length ref)) (not colon))
+        (bad "junk after the address"))
+      (let ((host (cond (close (subseq ref 1 close))
+                        (colon (subseq ref 0 colon))
+                        (t ref)))
+            (port (when colon
+                    (let ((digits (subseq ref (1+ colon))))
+                      (unless (and (plusp (length digits)) (every #'digit-char-p digits))
+                        (bad "bad port"))
+                      (let ((n (parse-integer digits)))
+                        (unless (<= 1 n 65535) (bad "port out of range"))
+                        n)))))
+        (when (zerop (length host)) (bad "no host"))
+        (values host port)))))
 
 ;;; ------------------------------------------------------------------
 ;;; Connection loss and reconnection
@@ -858,55 +886,73 @@ sent after reconnection."
   (unless (valid-topic-name-p topic)
     (error 'mqtt-error :message (format nil "invalid topic name ~s" topic)))
   (setf properties (check-publish-properties properties))
-  ;; The server's limits from CONNACK (3.2.2.3.4, 3.2.2.3.5). Checked outside
-  ;; the client lock so a handler or the debugger does not stall the client.
-  (multiple-value-bind (known maximum-qos retain-available)
-      (with-client-lock (client)
-        (values (client-ever-connected client)
-                (client-server-maximum-qos client)
-                (client-server-retain-available client)))
-    (when (and known (> qos maximum-qos))
-      (restart-case
-          (error 'operation-failed :operation :publish :reason-code #x9B
-                                   :properties (list :reason-string
-                                                     (format nil "server maximum QoS is ~d"
-                                                             maximum-qos)))
-        (downgrade-qos ()
-          :report (lambda (s) (format s "Publish at QoS ~d, the server's maximum." maximum-qos))
-          (setf qos maximum-qos))))
-    (when (and retain known (not retain-available))
-      (restart-case (error 'operation-failed :operation :publish :reason-code #x9A)
-        (publish-without-retain ()
-          :report "Publish without the retain flag."
-          (setf retain nil)))))
-  (when (and (getf properties :correlation-data))
+  (when (getf properties :correlation-data)
     (setf properties (list* :correlation-data (payload-octets (getf properties :correlation-data))
                             (plist-remove properties :correlation-data))))
-  (let ((packet (make-instance 'publish-packet :topic topic :qos qos :retain (and retain t)
-                                               :payload (payload-octets payload)
-                                               :properties properties)))
-    (if (zerop qos)
-        (progn
-          (unless (connectedp client) (error 'not-connected))
-          (%send-publish client packet)
-          nil)
-        (let ((op nil))
-          (with-client-lock (client)
-            (unless (or (connectedp client)
-                        (and (client-auto-reconnect client) (client-ever-connected client)
-                             (not (client-stopping client))))
-              (error 'not-connected))
-            (setf (packet-id packet) (allocate-packet-id client))
-            (let ((limit (client-server-maximum-packet-size client)))
-              (when limit
-                (let ((size (length (encode-packet packet))))
-                  (when (> size limit)
-                    (error 'packet-too-large :size size :limit limit)))))
-            (setf op (register-op client (make-op :publish :packet-id (packet-id packet)
-                                                           :packet packet)))
-            (fifo-push (client-queue client) op)
-            (pump-queue client))
-          (if wait (wait-op client op timeout) op)))))
+  (loop
+    ;; The server's limits from CONNACK (3.2.2.3.4, 3.2.2.3.5). Signalled
+    ;; outside the client lock so a handler or the debugger does not stall
+    ;; the client.
+    (multiple-value-bind (known maximum-qos retain-available)
+        (with-client-lock (client)
+          (values (client-ever-connected client)
+                  (client-server-maximum-qos client)
+                  (client-server-retain-available client)))
+      (when (and known (> qos maximum-qos))
+        (restart-case
+            (error 'operation-failed :operation :publish :reason-code #x9B
+                                     :properties (list :reason-string
+                                                       (format nil "server maximum QoS is ~d"
+                                                               maximum-qos)))
+          (downgrade-qos ()
+            :report (lambda (s) (format s "Publish at QoS ~d, the server's maximum." maximum-qos))
+            (setf qos maximum-qos))))
+      (when (and retain known (not retain-available))
+        (restart-case (error 'operation-failed :operation :publish :reason-code #x9A)
+          (publish-without-retain ()
+            :report "Publish without the retain flag."
+            (setf retain nil)))))
+    ;; Send or queue under the lock, checking the limits again there: a
+    ;; reconnect since the check above may have brought new ones, and then we
+    ;; go round again.
+    (let ((packet (make-instance 'publish-packet :topic topic :qos qos :retain (and retain t)
+                                                 :payload (payload-octets payload)
+                                                 :properties properties)))
+      (if (zerop qos)
+          (when (with-client-lock (client)
+                  (when (publish-within-limits-p client qos retain)
+                    (unless (connectedp client) (error 'not-connected))
+                    (%send-publish client packet)
+                    t))
+            (return nil))
+          (let ((op (with-client-lock (client)
+                      (when (publish-within-limits-p client qos retain)
+                        (unless (or (connectedp client)
+                                    (and (client-auto-reconnect client)
+                                         (client-ever-connected client)
+                                         (not (client-stopping client))))
+                          (error 'not-connected))
+                        (setf (packet-id packet) (allocate-packet-id client))
+                        (let ((limit (client-server-maximum-packet-size client)))
+                          (when limit
+                            (let ((size (length (encode-packet packet))))
+                              (when (> size limit)
+                                (error 'packet-too-large :size size :limit limit)))))
+                        (let ((op (register-op client (make-op :publish
+                                                               :packet-id (packet-id packet)
+                                                               :packet packet))))
+                          (fifo-push (client-queue client) op)
+                          (pump-queue client)
+                          op)))))
+            (when op
+              (return (if wait (wait-op client op timeout) op))))))))
+
+(defun publish-within-limits-p (client qos retain)
+  "True if the server's CONNACK limits allow a publish at QOS with RETAIN.
+Client lock held."
+  (or (not (client-ever-connected client))
+      (and (<= qos (client-server-maximum-qos client))
+           (or (not retain) (client-server-retain-available client)))))
 
 (defun normalize-subscriptions (spec default-qos)
   (flet ((one (x)
