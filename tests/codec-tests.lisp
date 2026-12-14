@@ -370,6 +370,8 @@
                                                  (use-value #x80))))
              (decode-packet-octets (octets #x90 #x05 #x00 #x01 #x00 #x01 #x03)))))
     (is (equal '(1 #x80) (packet-reason-codes p))))
+  ;; With no restart in effect the function declines, like CL:CONTINUE.
+  (is (null (accept-reason-code (make-condition 'invalid-reason-code :code 1 :packet-kind :auth))))
   ;; Through READ-PACKET as well.
   (let ((p (handler-bind ((invalid-reason-code #'accept-reason-code))
              (read-packet (make-short-read-stream (octets #xF0 #x01 #x80) 1)))))

@@ -127,6 +127,10 @@ the restart DROP-PROPERTY."))
     (when restart
       (apply #'invoke-restart restart args))))
 
+(defun accept-reason-code (&optional condition)
+  "INVALID-REASON-CODE: keep the reason code as received."
+  (invoke-restart-if-present 'accept-reason-code condition))
+
 (defun use-replacement-character (&optional condition)
   "INVALID-UTF8: decode the payload with U+FFFD for each invalid byte."
   (invoke-restart-if-present 'use-replacement-character condition))

@@ -103,7 +103,7 @@ condition, so it can be passed straight to `handler-bind`:
 
 | Signalled by | Condition | Restart |
 | --- | --- | --- |
-| `message-payload-string` | `invalid-utf8` | `use-replacement-character` (U+FFFD for each invalid byte), `use-value` |
+| `message-payload-string` | `invalid-utf8` | `use-replacement-character` (one U+FFFD per invalid sequence, as Unicode recommends), `use-value` |
 | any operation's timeout | `mqtt-timeout` | `continue-waiting` (optionally for a given number of seconds) |
 | `publish` above the server's maximum QoS | `operation-failed` (`#x9B`) | `downgrade-qos` |
 | `publish` with retain the server does not support | `operation-failed` (`#x9A`) | `publish-without-retain` |
@@ -121,6 +121,12 @@ condition, so it can be passed straight to `handler-bind`:
 (handler-bind ((mqtt5:connection-refused #'mqtt5:use-server-reference))
   (mqtt5:connect c))
 ```
+
+`use-server-reference` connects to the first server the reference names. With
+no port, that server's default port (1883, or 8883 with TLS) is used. Each
+`connect` call follows at most five redirects and never returns to a server it
+has already tried. Past that point the restart is not offered, so two servers
+referring to each other cannot keep the client going round.
 
 Timeouts are signalled without holding the client's lock, so the client keeps
 running while a handler or the debugger decides. An operation that timed out
@@ -213,7 +219,7 @@ How each backend is driven:
 
 ## Tests
 
-`make test` runs 566 checks:
+`make test` runs 586 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.

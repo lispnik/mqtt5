@@ -245,15 +245,25 @@
   (let ((m (make-message :topic "t" :payload (octets #x61 #xFF #x62 #xE2 #x82)))
         (r (code-char #xFFFD)))
     (signals invalid-utf8 (message-payload-string m))
-    (is (string= (coerce (list #\a r #\b r r) 'string)
+    ;; The truncated sequence E2 82 is one maximal subpart: one U+FFFD.
+    (is (string= (coerce (list #\a r #\b r) 'string)
                  (handler-bind ((invalid-utf8 #'use-replacement-character))
                    (message-payload-string m))))
     (is (string= "?" (handler-bind ((invalid-utf8 (lambda (c) (use-value "?" c))))
                        (message-payload-string m))))
-    ;; An encoded surrogate (ED A0 80) is three invalid bytes; valid input is
-    ;; untouched by the replacement mode.
-    (is (string= (coerce (list r r r) 'string)
-                 (utf8-decode (octets #xED #xA0 #x80) :replacement r)))
+    ;; Maximal subparts (Unicode chapter 3): a truncated sequence is one
+    ;; replacement, but bytes no well-formed sequence could continue with (an
+    ;; encoded surrogate, an overlong form, a code point past U+10FFFF) each
+    ;; get their own.
+    (flet ((decode (&rest bytes) (utf8-decode (apply #'octets bytes) :replacement r))
+           (str (&rest chars) (coerce chars 'string)))
+      (is (string= (str r #\A) (decode #xE2 #x82 #x41)))
+      (is (string= (str r) (decode #xF0 #x9F #x98)))
+      (is (string= (str r #\A) (decode #xF0 #x9F #x98 #x41)))
+      (is (string= (str r r r) (decode #xED #xA0 #x80)))
+      (is (string= (str r r) (decode #xC0 #xAF)))
+      (is (string= (str r r r r) (decode #xF4 #x90 #x80 #x80)))
+      (is (string= (str r r #\A) (decode #xE0 #x80 #x41))))
     (is (string= "héllo" (utf8-decode (utf8-encode "héllo") :replacement r)))
     (is (string= "ok" (message-payload-string (make-message :topic "t" :payload "ok"))))))
 
@@ -385,5 +395,59 @@
     (is (equal '("::1" nil) (p "[::1]")))
     (is (equal '("::1" nil) (p "::1")))
     (is (equal '("a" 1) (p "a:1 b:2")))
-    (signals mqtt-error (p "host:port"))
-    (signals mqtt-error (p ""))))
+    (dolist (bad '("host:port" "" "host:" "host:80abc" "host:-1" "host:0" "host:70000"
+                   "[::1]x" "[]:1883" ":1883"))
+      (signals mqtt-error (p bad) "~s" bad))))
+
+(test server-reference-loops
+  ;; A refers to B and B back to A: we follow one redirect, then the restart
+  ;; is no longer offered and the refusal propagates.
+  (let ((b-port nil) (redirects 0))
+    (with-fake-server (a s)
+        (progn (read-packet s)
+               (loop until b-port do (sleep 0.01))
+               (write-packet (make-instance 'connack-packet
+                                            :reason-code #x9D
+                                            :properties (list :server-reference
+                                                              (format nil "127.0.0.1:~d" b-port)))
+                             s))
+      (with-fake-server (b s)
+          (fake-accept s :reason-code #x9D
+                         :properties (list :server-reference (format nil "127.0.0.1:~d" a)))
+        (setf b-port b)
+        (let ((c (make-client :host "127.0.0.1" :port a :client-id "bounced" :keep-alive 0)))
+          (signals connection-refused
+            (handler-bind ((connection-refused (lambda (e)
+                                                 (when (find-restart 'use-server-reference e)
+                                                   (incf redirects))
+                                                 (use-server-reference e))))
+              (connect c)))
+          (is (= 1 redirects))))))
+  ;; A server that refers to itself gets no redirect at all.
+  (with-fake-server (port s)
+      (fake-accept s :reason-code #x9C
+                     :properties (list :server-reference (format nil "127.0.0.1:~d" port)))
+    (let ((c (make-client :host "127.0.0.1" :port port :client-id "self" :keep-alive 0)))
+      (handler-case
+          (handler-bind ((connection-refused
+                           (lambda (e) (is (null (find-restart 'use-server-reference e))))))
+            (connect c))
+        (connection-refused () nil)))))
+
+(test server-reference-without-port
+  ;; A reference with no port means the default port, not the one we used.
+  (with-fake-server (port s)
+      (fake-accept s :reason-code #x9C :properties '(:server-reference "127.0.0.1"))
+    (let ((c (make-client :host "127.0.0.1" :port port :client-id "portless"
+                          :keep-alive 0 :connect-timeout 2))
+          (redirected nil))
+      (handler-case
+          (handler-bind ((connection-refused (lambda (e)
+                                               (unless redirected
+                                                 (setf redirected t)
+                                                 (use-server-reference e)))))
+            (connect c))
+        (error () nil))
+      (is-true redirected)
+      (is (= 1883 (client-effective-port c)))
+      (ignore-errors (disconnect c)))))
