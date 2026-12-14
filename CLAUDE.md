@@ -28,7 +28,13 @@ make examples
 
 # One example
 sbcl --non-interactive --load examples/pubsub.lisp
+
+# Fuzz the codec and a live broker (minutes; exits non-zero on findings)
+make fuzz
+FUZZ_CODEC=200000 FUZZ_BROKER=5000 FUZZ_SEED=42 make fuzz
 ```
+
+CI (`.github/workflows/test.yml`) runs `make test`, `make examples` and a short `make fuzz` on Linux, using the versions pinned in `ocicl.csv`. It fails if any test was skipped. A local SBCL may resolve dependencies from elsewhere first (for example a user-wide ASDF source registry), so a local pass does not prove the pinned versions work. Run with a clean `HOME` that has only `ocicl setup` in `.sbclrc` to reproduce CI.
 
 There is no separate lint or build step; loading the system compiles it. Treat new compiler warnings as failures.
 
@@ -84,6 +90,7 @@ One accept thread per listener, a reader and a writer thread per connection, and
 - `with-raw-connection`, `raw-send`, `raw-read`, `raw-connect`: raw sockets, for packets the client API refuses to build.
 - `with-fake-server` / `fake-accept`: a scripted server, for client behaviour our broker never provokes.
 - `ensure-pki`, `pki-file`, `with-mosquitto`, `program-available-p`: external tools; guard tests on availability so they skip cleanly.
+- `make-short-read-stream`: a stream whose `read-sequence` returns short, for transport-reading code.
 - `clear-tls-session-cache`: pure-tls keeps a process-wide TLS 1.3 session ticket cache per host name, so a test that expects a full handshake (for example one that expects a certificate to be rejected) must clear it first.
 
 The tests package imports internal symbols from `mqtt5` explicitly in `tests/package.lisp`; add to that list when a test needs another internal.

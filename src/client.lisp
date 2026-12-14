@@ -1057,23 +1057,42 @@ after TIMEOUT seconds (NIL waits forever)."
 
 (defun reauthenticate (client &key data timeout)
   "Start enhanced re-authentication (4.12.1) with the connection's
-authentication method. Returns the properties of the server's final AUTH."
+authentication method. Returns the properties of the server's final AUTH.
+
+If an earlier call gave up waiting (it timed out) and the server has not
+finished that exchange yet, this waits for that exchange instead of starting a
+second one, and DATA is not sent."
   (let ((method (client-authentication-method client))
-        (op (make-op :reauth)))
+        (op nil))
     (unless method
       (error 'mqtt-error :message "client has no authentication method"))
     (with-client-lock (client)
       (unless (connectedp client) (error 'not-connected))
-      (when (client-reauth-op client)
-        (error 'mqtt-error :message "re-authentication already in progress"))
-      (setf (client-reauth-op client) op)
-      (%send client (make-instance 'auth-packet
-                                   :reason-code #x19
-                                   :properties (list* :authentication-method method
-                                                      (when data
-                                                        (list :authentication-data
-                                                              (payload-octets data)))))))
-    (wait-op client op timeout)))
+      (let ((pending (client-reauth-op client)))
+        (cond ((null pending)
+               (setf op (make-op :reauth)
+                     (client-reauth-op client) op)
+               (%send client (make-instance 'auth-packet
+                                            :reason-code #x19
+                                            :properties (list* :authentication-method method
+                                                               (when data
+                                                                 (list :authentication-data
+                                                                       (payload-octets data)))))))
+              ;; Still outstanding at the server: sending another AUTH 0x19
+              ;; mid-exchange would confuse it, and a late answer must still
+              ;; find this operation.
+              ((eq (op-state pending) :abandoned)
+               (setf (op-state pending) :waiting
+                     op pending))
+              (t (error 'mqtt-error :message "re-authentication already in progress")))))
+    (let ((done nil))
+      (unwind-protect
+           (multiple-value-prog1 (wait-op client op timeout)
+             (setf done t))
+        (unless done
+          (with-client-lock (client)
+            (unless (op-done op)
+              (setf (op-state op) :abandoned))))))))
 
 (defun request (client topic payload &key response-topic (qos 1) properties timeout)
   "Publish a request and wait for the response (4.10). The response is the

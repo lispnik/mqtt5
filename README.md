@@ -219,7 +219,7 @@ How each backend is driven:
 
 ## Tests
 
-`make test` runs 586 checks:
+`make test` runs 592 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.
@@ -233,6 +233,15 @@ How each backend is driven:
 The TLS tests need `openssl` and the interop tests need `mosquitto`,
 `mosquitto_pub` and `mosquitto_sub`. Without those tools the tests are
 skipped, not failed.
+
+`make fuzz` fuzzes the codec and a live broker for a few minutes and exits
+non-zero on any finding. `FUZZ_CODEC`, `FUZZ_BROKER` and `FUZZ_SEED` set the
+number of inputs, the number of broker sessions and the seed. A failing run
+prints its seed so it can be reproduced.
+
+CI (`.github/workflows/test.yml`) runs the tests, the examples and a short
+fuzz run on Linux. It uses the dependency versions pinned in `ocicl.csv`, and
+it fails if any test was skipped.
 
 ## Examples
 

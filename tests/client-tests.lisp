@@ -451,3 +451,32 @@
       (is-true redirected)
       (is (= 1883 (client-effective-port c)))
       (ignore-errors (disconnect c)))))
+
+(test reauthenticate-after-timeout
+  ;; The server holds back its answer to AUTH 0x19. A call that times out
+  ;; leaves the exchange outstanding; the next call waits for it (sending no
+  ;; second AUTH) instead of failing with "already in progress".
+  (let ((auths 0) (release nil))
+    (with-fake-server (port s)
+        (progn (fake-accept s :properties '(:authentication-method "M"))
+               (loop for p = (read-packet s)
+                     while p
+                     do (when (typep p 'auth-packet)
+                          (incf auths)
+                          (loop until release do (sleep 0.01))
+                          (write-packet (make-instance 'auth-packet
+                                                       :properties '(:authentication-method "M"))
+                                        s))))
+      (let ((c (make-client :host "127.0.0.1" :port port :keep-alive 0
+                            :authentication-method "M"
+                            :auth-handler (lambda (&rest args) (declare (ignore args)) nil))))
+        (connect c)
+        (signals mqtt-timeout (reauthenticate c :timeout 0.3))
+        (signals mqtt-timeout (reauthenticate c :timeout 0.3))
+        (bt:make-thread (lambda () (sleep 0.3) (setf release t)))
+        (is (equal "M" (getf (reauthenticate c :timeout 5) :authentication-method)))
+        (is (= 1 auths))
+        ;; With the exchange finished, the next call starts a new one.
+        (is (equal "M" (getf (reauthenticate c :timeout 5) :authentication-method)))
+        (is (= 2 auths))
+        (disconnect c)))))
