@@ -47,6 +47,13 @@ Messages are queued for `receive-message` unless you pass
 delivery thread; the acknowledgement is sent after it returns. It may publish,
 subscribe or call `request`.
 
+Either way, a QoS 1 or 2 message is acknowledged only once the application has
+it: when the handler returns, or when `receive-message` hands it over. A slow
+consumer therefore holds up the server through its receive maximum (4.9)
+instead of growing an unbounded queue. QoS 0 messages have no flow control, so
+at most `:max-queued-messages` (default 10000) of them wait for
+`receive-message`; newer ones are dropped and logged.
+
 Publishing at QoS 1 or 2 blocks until the exchange completes and returns the
 reason code (`0`, or `#x10` "no matching subscribers"). A failure code signals
 `operation-failed`. Pass `:wait nil` to get an operation object back instead.
@@ -71,11 +78,22 @@ Persistent sessions with automatic reconnection:
                            :properties (:will-delay-interval 10)))
 ```
 
-While reconnecting, QoS 1/2 publishes queue and go out after the reconnect.
-If the server resumed the session, unacknowledged messages are resent with
-DUP set and in their original order. If it did not, publishes that were
-already sent fail with `session-lost`, as MQTT-3.2.2-5 requires, and
-subscriptions are re-sent (`:resubscribe t`, the default).
+While reconnecting, publishes queue and go out after the reconnect (QoS 0
+ones up to `:max-queued-messages`), and `subscribe`, `unsubscribe` and
+`request` wait for the connection, up to their timeout. If the server resumed
+the session, unacknowledged messages are resent with DUP set and in their
+original order. If it did not, publishes that were already sent fail with
+`session-lost`, as MQTT-3.2.2-5 requires, and subscriptions are re-sent
+(`:resubscribe t`, the default).
+
+Reconnection backs off exponentially, with jitter so that clients dropped
+together do not return together. A DISCONNECT or CONNACK carrying a Server
+Reference (`#x9C`/`#x9D`, 4.11) is followed at once, with the same hop limit as
+`use-server-reference`. A refusal that retrying cannot fix (bad credentials,
+client identifier rejected, not authorized, banned, unsupported protocol
+version or authentication method, will problems) ends reconnection: waiting
+operations fail and `:on-disconnect` is called with the `connection-refused`
+condition.
 
 Request/response (4.10):
 
@@ -154,6 +172,63 @@ stays registered, so a late acknowledgement still completes it.
 (mqtt5:stop-broker *broker*)
 ```
 
+While a hook runs, `mqtt5:*connection*` is the client's connection, readable
+with `connection-client-id`, `connection-username`, `connection-peer-address`,
+`connection-peer-port`, `connection-connected-at` (a universal time) and
+`connection-peer-certificate`. With a TLS listener that receives a client
+certificate, the last returns a `peer-certificate` with
+`peer-certificate-common-names` and `peer-certificate-fingerprint` (SHA-256
+octets), so authentication can rely on the certificate:
+
+```lisp
+:authenticate (lambda (client-id username password)
+                (declare (ignore username password))
+                (let ((cert (mqtt5:connection-peer-certificate mqtt5:*connection*)))
+                  (and cert (member client-id (mqtt5:peer-certificate-common-names cert)
+                                    :test #'string=))))
+```
+
+Notification hooks run after the event, outside the broker lock, so they may
+call the broker API. Errors they signal are logged.
+
+- `:on-connect (lambda (connection) ...)`: after a client's CONNACK is sent.
+- `:on-disconnect (lambda (connection) ...)`: when a connected client's
+  connection ends, for any reason.
+- `:on-publish (lambda (connection message) ...)`: when a client's PUBLISH is
+  accepted.
+
+In-process subscribers receive messages without a network client:
+
+```lisp
+(let ((sub (mqtt5:broker-subscribe *broker* "sensors/#"
+                                   (lambda (m) (store (mqtt5:message-topic m)
+                                                      (mqtt5:message-payload m))))))
+  ...
+  (mqtt5:broker-unsubscribe *broker* sub))
+```
+
+The function runs on the broker's local delivery thread, one message at a
+time. Matching retained messages are delivered first unless `:retained nil` is
+given. A local subscriber counts as a match, so publishers get `0` rather than
+`#x10`. Shared subscriptions are for clients only.
+
+Administration:
+
+| Function | Does |
+| --- | --- |
+| `broker-clients` | Connections of the connected clients, oldest first |
+| `broker-session-ids` | Client identifiers of all sessions, connected or not |
+| `broker-disconnect-client` | Disconnect a client (DISCONNECT `#x98` by default); the session stays |
+| `broker-delete-session` | Discard a session, disconnecting its client |
+| `broker-retained-messages` | Retained messages matching a filter (default `#`) |
+| `broker-clear-retained` | Delete the retained messages matching a filter |
+
+Each connection's outbound queue holds at most `:max-send-queue` packets
+(default 10000). A QoS 0 message for a subscriber whose queue is full is
+dropped, so a subscriber that stops reading cannot exhaust the broker's
+memory. QoS 1/2 delivery is already bounded by the client's receive maximum
+and `:max-queued-messages`.
+
 Supported:
 
 - **Delivery:** QoS 0/1/2 with exactly-once handling of duplicates, plus
@@ -196,6 +271,19 @@ may carry a code.
 Sessions and retained messages are kept in memory. There is no persistence
 across broker restarts, no WebSocket transport and no bridging.
 
+## Logging
+
+The client and broker are silent unless `mqtt5:*log-function*` is set to a
+function of `(level format-control &rest args)`, with level one of `:debug`,
+`:info`, `:warn`, `:error`. They log from their own threads, which do not see
+a `let` binding, so set it globally:
+
+```lisp
+(setf mqtt5:*log-function*
+      (lambda (level control &rest args)
+        (format *error-output* "~&[~(~a~)] ~?~%" level control args)))
+```
+
 ## TLS
 
 `make-tls-options` keys: `:backend`, `:verify`, `:ca-file`, `:ca-directory`,
@@ -219,7 +307,7 @@ How each backend is driven:
 
 ## Tests
 
-`make test` runs 586 checks:
+`make test` runs 668 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.
@@ -233,6 +321,15 @@ How each backend is driven:
 The TLS tests need `openssl` and the interop tests need `mosquitto`,
 `mosquitto_pub` and `mosquitto_sub`. Without those tools the tests are
 skipped, not failed.
+
+`make fuzz` fuzzes the codec and a live broker for a few minutes and exits
+non-zero on any finding. `FUZZ_CODEC`, `FUZZ_BROKER` and `FUZZ_SEED` set the
+number of inputs, the number of broker sessions and the seed. A failing run
+prints its seed so it can be reproduced.
+
+CI (`.github/workflows/test.yml`) runs the tests, the examples and a short
+fuzz run on Linux. It uses the dependency versions pinned in `ocicl.csv`, and
+it fails if any test was skipped.
 
 ## Examples
 

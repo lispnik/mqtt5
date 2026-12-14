@@ -1,6 +1,6 @@
 SBCL ?= sbcl
 
-.PHONY: test examples
+.PHONY: test examples fuzz
 
 test:
 	$(SBCL) --non-interactive \
@@ -14,3 +14,8 @@ examples:
 	  echo "== examples/$$e.lisp"; \
 	  $(SBCL) --noinform --non-interactive --load examples/$$e.lisp || exit 1; \
 	done
+
+# Codec and broker fuzzing; slower than `make test`. Settings come from the
+# environment: FUZZ_CODEC (inputs), FUZZ_BROKER (sessions), FUZZ_SEED.
+fuzz:
+	$(SBCL) --non-interactive --load tests/fuzz.lisp

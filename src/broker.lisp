@@ -38,6 +38,10 @@
   (state :publish)                    ; :publish (awaiting PUBACK/PUBREC) or :pubrel
   (seq 0))
 
+(defstruct (local-subscription (:constructor make-local-subscription (filter function)))
+  "An in-process subscriber made by BROKER-SUBSCRIBE."
+  filter function)
+
 (defstruct (session (:constructor make-session (client-id)))
   client-id
   (subscriptions (make-hash-table :test 'equal)) ; full filter -> sub-entry
@@ -86,7 +90,14 @@
    (authenticate :initarg :authenticate :reader broker-authenticate)
    (enhanced-authenticate :initarg :enhanced-authenticate :reader broker-enhanced-authenticate)
    (authorize-publish :initarg :authorize-publish :reader broker-authorize-publish)
-   (authorize-subscribe :initarg :authorize-subscribe :reader broker-authorize-subscribe))
+   (authorize-subscribe :initarg :authorize-subscribe :reader broker-authorize-subscribe)
+   (max-send-queue :initarg :max-send-queue :reader broker-max-send-queue)
+   (on-connect :initarg :on-connect :reader broker-on-connect)
+   (on-disconnect :initarg :on-disconnect :reader broker-on-disconnect)
+   (on-publish :initarg :on-publish :reader broker-on-publish)
+   ;; In-process subscribers (BROKER-SUBSCRIBE) and the thread that calls them.
+   (local-subscriptions :initform '() :accessor broker-local-subscriptions)
+   (local-mailbox :initform (make-mailbox) :reader broker-local-mailbox))
   (:default-initargs
    :listeners '((:port 1883))
    :receive-maximum 65535
@@ -105,7 +116,11 @@
    :authenticate nil
    :enhanced-authenticate nil
    :authorize-publish nil
-   :authorize-subscribe nil))
+   :authorize-subscribe nil
+   :max-send-queue 10000
+   :on-connect nil
+   :on-disconnect nil
+   :on-publish nil))
 
 (defun make-broker (&rest initargs &key listeners receive-maximum maximum-qos
                                         retain-available maximum-packet-size
@@ -116,7 +131,8 @@
                                         shared-subscription-available response-information
                                         max-queued-messages connect-timeout authenticate
                                         enhanced-authenticate authorize-publish
-                                        authorize-subscribe)
+                                        authorize-subscribe max-send-queue on-connect
+                                        on-disconnect on-publish)
   "Create a broker. START-BROKER opens its listeners.
 
 LISTENERS   List of listener plists: (:port P [:host H] [:tls TLS-OPTIONS]).
@@ -128,6 +144,9 @@ SHARED-SUBSCRIPTION-AVAILABLE, RESPONSE-INFORMATION
             Server capabilities reported in CONNACK and enforced.
 MAX-QUEUED-MESSAGES  Per-session limit on QoS 1/2 messages waiting for
             delivery; newer messages are dropped beyond it.
+MAX-SEND-QUEUE  Per-connection limit on packets waiting to be written. A QoS 0
+            message for a subscriber whose queue is full is dropped, so a
+            subscriber that stops reading cannot exhaust memory.
 CONNECT-TIMEOUT  Seconds a new connection has to complete TLS and CONNECT.
 
 Hooks:
@@ -138,13 +157,22 @@ ENHANCED-AUTHENTICATE  (lambda (client-id method data state)) -> (values
             :CONTINUE :FAIL (or a reason code). STATE starts as NIL.
 AUTHORIZE-PUBLISH  (lambda (client-id username topic qos retain)) -> boolean.
 AUTHORIZE-SUBSCRIBE  (lambda (client-id username filter qos)) -> NIL to deny,
-            T to grant, or a maximum QoS to grant."
+            T to grant, or a maximum QoS to grant.
+ON-CONNECT  (lambda (connection)) after a client's CONNACK is sent.
+ON-DISCONNECT  (lambda (connection)) when a connected client's connection ends.
+ON-PUBLISH  (lambda (connection message)) when a client's PUBLISH is accepted.
+
+While any hook runs, *CONNECTION* is the client's connection; CONNECTION-
+readers give its client id, username, peer address and TLS certificate. The
+notification hooks run outside the broker lock, on the connection's thread, so
+they may call the broker API; errors they signal are logged."
   (declare (ignore listeners receive-maximum maximum-qos retain-available
                    maximum-packet-size topic-alias-maximum server-keep-alive
                    maximum-session-expiry-interval wildcard-subscription-available
                    subscription-identifiers-available shared-subscription-available
                    response-information max-queued-messages connect-timeout authenticate
-                   enhanced-authenticate authorize-publish authorize-subscribe))
+                   enhanced-authenticate authorize-publish authorize-subscribe
+                   max-send-queue on-connect on-disconnect on-publish))
   (apply #'make-instance 'broker initargs))
 
 (defmacro with-broker-lock ((broker) &body body)
@@ -169,7 +197,33 @@ AUTHORIZE-SUBSCRIBE  (lambda (client-id username filter qos)) -> NIL to deny,
    (reader-thread :initform nil :accessor conn-reader-thread)
    (publish-will :initform t :accessor conn-publish-will)
    (auth-method :initform nil :accessor conn-auth-method)
-   (auth-state :initform nil :accessor conn-auth-state)))
+   (auth-state :initform nil :accessor conn-auth-state)
+   (peer-address :initform nil :accessor conn-peer-address)
+   (peer-port :initform nil :accessor conn-peer-port)
+   (peer-certificate :initform nil :accessor conn-peer-certificate)
+   (connected-at :initform nil :accessor conn-connected-at)))
+
+(defvar *connection* nil
+  "While a broker hook runs, the connection of the client concerned.")
+
+(defun connection-client-id (connection) (conn-client-id connection))
+(defun connection-username (connection) (conn-username connection))
+(defun connection-peer-address (connection)
+  "The client's IP address as a string."
+  (conn-peer-address connection))
+(defun connection-peer-port (connection) (conn-peer-port connection))
+(defun connection-peer-certificate (connection)
+  "The client's TLS certificate as a PEER-CERTIFICATE, or NIL."
+  (conn-peer-certificate connection))
+(defun connection-connected-at (connection)
+  "When the client's CONNECT was accepted, as a universal time, or NIL."
+  (conn-connected-at connection))
+
+(defun call-hook (name fn &rest args)
+  "Call a user hook, logging rather than propagating its errors."
+  (when fn
+    (handler-case (apply fn args)
+      (error (e) (log-event :error "broker ~(~a~) hook: ~a" name e)))))
 
 (defmethod print-object ((c broker-connection) stream)
   (print-unreadable-object (c stream :type t :identity t)
@@ -281,7 +335,12 @@ maximum allows."
   (let ((d (make-delivery stored qos retain sub-ids))
         (conn (live-connection session)))
     (if (zerop qos)
-        (when conn (send-delivery conn d))
+        (when conn
+          (if (>= (mailbox-count (conn-outbox conn)) (broker-max-send-queue broker))
+              (log-event :warn "send queue full for ~a; dropping QoS 0 message on ~s"
+                         (session-client-id session)
+                         (message-topic (stored-message-message stored)))
+              (send-delivery conn d)))
         (progn
           (if (>= (fifo-count (session-pending session)) (broker-max-queued-messages broker))
               (log-event :warn "queue full for ~a; dropping message on ~s"
@@ -329,6 +388,12 @@ subscriptions it went to. Broker lock held."
                        (incf count)
                        (deliver-to-session broker session stored
                                            (list (gethash cid group)))))))))
+    ;; In-process subscribers, called on the broker's local delivery thread.
+    (dolist (ls (broker-local-subscriptions broker))
+      (when (topic-matches-p (local-subscription-filter ls) topic)
+        (incf count)
+        (mailbox-put (broker-local-mailbox broker)
+                     (cons ls (stored-message-message stored)))))
     count))
 
 (defun deliver-to-session (broker session stored entries)
@@ -523,7 +588,8 @@ response data for the CONNACK."
                   (session-will-delay session) (or will-delay 0)
                   (session-connection session) conn
                   (conn-session conn) session
-                  (conn-state conn) :connected)
+                  (conn-state conn) :connected
+                  (conn-connected-at conn) (get-universal-time))
             (clrhash (conn-inbound-aliases conn))
             (conn-send conn
                        (make-instance
@@ -572,7 +638,8 @@ response data for the CONNACK."
                       (conn-send conn (make-instance 'pubrel-packet :id (delivery-packet-id d)))
                       (unless (send-delivery conn d :dup t)
                         (remhash (delivery-packet-id d) (session-inflight session))))))
-              (pump-session session))))))))
+              (pump-session session)))))
+      (call-hook :on-connect (broker-on-connect broker) conn))))
 
 ;;; ------------------------------------------------------------------
 ;;; Packets from a connected client
@@ -615,7 +682,8 @@ response data for the CONNACK."
            (allowed (or (null authz)
                         (funcall authz (conn-client-id conn) (conn-username conn)
                                  topic qos (packet-retain p))))
-           (session (conn-session conn)))
+           (session (conn-session conn))
+           (published nil))
       (with-broker-lock (broker)
         (when (and (= qos 2) (gethash id (session-inbound-qos2 session)))
           ;; Duplicate: acknowledge again without routing.
@@ -634,7 +702,8 @@ response data for the CONNACK."
                    (stored (make-stored-message msg
                                                 :expires-at (and interval (+ (now) interval))
                                                 :origin (conn-client-id conn))))
-              (setf count (publish-stored broker stored))))
+              (setf count (publish-stored broker stored)
+                    published msg)))
           (let ((rc (cond ((not allowed) #x87)
                           ((zerop count) #x10)
                           (t 0))))
@@ -642,7 +711,9 @@ response data for the CONNACK."
               (1 (conn-send conn (make-instance 'puback-packet :id id :reason-code rc)))
               (2 (unless (reason-code-error-p rc)
                    (setf (gethash id (session-inbound-qos2 session)) t))
-                 (conn-send conn (make-instance 'pubrec-packet :id id :reason-code rc))))))))))
+                 (conn-send conn (make-instance 'pubrec-packet :id id :reason-code rc)))))))
+      (when published
+        (call-hook :on-publish (broker-on-publish broker) conn published)))))
 
 (defmethod broker-handle ((conn broker-connection) (p pubrel-packet))
   (with-broker-lock ((conn-broker conn))
@@ -830,7 +901,14 @@ response data for the CONNACK."
                (return-from serve-connection))))
          (conn (make-instance 'broker-connection :broker broker :transport transport
                                                  :connect-deadline deadline)))
-    (setf (conn-reader-thread conn) (bt:current-thread))
+    (setf (conn-reader-thread conn) (bt:current-thread)
+          (conn-peer-address conn) (ignore-errors
+                                    (let ((addr (usocket:get-peer-address sock)))
+                                      (if (vectorp addr)
+                                          (usocket:host-to-hostname addr)
+                                          (princ-to-string addr))))
+          (conn-peer-port conn) (ignore-errors (usocket:get-peer-port sock))
+          (conn-peer-certificate conn) (transport-peer-certificate transport))
     (with-broker-lock (broker)
       (unless (broker-running broker)
         (transport-close transport)
@@ -838,9 +916,13 @@ response data for the CONNACK."
       (setf (gethash conn (broker-connections broker)) t))
     (setf (conn-writer-thread conn)
           (spawn "mqtt5 broker writer" (lambda () (writer-loop conn))))
-    (unwind-protect (connection-reader conn)
+    (unwind-protect (let ((*connection* conn))
+                      (connection-reader conn))
       (with-broker-lock (broker)
         (detach-connection broker conn))
+      (when (conn-connected-at conn)
+        (let ((*connection* conn))
+          (call-hook :on-disconnect (broker-on-disconnect broker) conn)))
       (setf (conn-state conn) :closing)
       (conn-send conn :close)
       (join-quietly (conn-writer-thread conn) 10)
@@ -945,8 +1027,22 @@ response data for the CONNACK."
                      host (listener-port listener) tls))))
     (setf (broker-listeners broker) (nreverse (broker-listeners broker)))
     (push (spawn "mqtt5 broker housekeeping" (lambda () (housekeeping-loop broker)))
+          (broker-threads broker))
+    (push (spawn "mqtt5 broker local delivery" (lambda () (local-delivery-loop broker)))
           (broker-threads broker)))
   broker)
+
+(defun local-delivery-loop (broker)
+  "Call BROKER-SUBSCRIBE functions, in order, outside the broker lock."
+  (loop
+    (let ((item (mailbox-get (broker-local-mailbox broker))))
+      (when (eq item :stop) (return))
+      (destructuring-bind (ls . message) item
+        ;; Skip deliveries queued before an unsubscribe.
+        (when (member ls (with-broker-lock (broker) (broker-local-subscriptions broker)))
+          (handler-case (funcall (local-subscription-function ls) message)
+            (error (e) (log-event :error "broker-subscribe function for ~s: ~a"
+                                  (local-subscription-filter ls) e))))))))
 
 (defun stop-broker (broker &key (timeout 5))
   "Disconnect every client with 0x8B (Server shutting down) and close the
@@ -959,6 +1055,7 @@ listeners."
         (if (eq (conn-state c) :connected)
             (conn-close c #x8B)
             (transport-shutdown (conn-transport c))))
+      (mailbox-put (broker-local-mailbox broker) :stop)
       (cv-broadcast (broker-cv broker)))
     (mapc #'join-quietly (broker-threads broker))
     (setf (broker-threads broker) nil)
@@ -1007,3 +1104,102 @@ subscriptions it was delivered to."
                                       :expires-at (and interval (+ (now) interval)))))
     (with-broker-lock (broker)
       (publish-stored broker stored))))
+
+;;; ------------------------------------------------------------------
+;;; In-process subscribers
+
+(defun broker-subscribe (broker filter function &key (retained t))
+  "Call FUNCTION with each MESSAGE published to a topic matching FILTER, from
+clients and from BROKER-PUBLISH. With RETAINED true, the retained messages
+FILTER matches are delivered first. FUNCTION runs on the broker's local
+delivery thread, one message at a time, outside the broker lock. Returns a
+subscription to pass to BROKER-UNSUBSCRIBE."
+  (when (parse-shared-subscription filter)
+    (error 'mqtt-error :message (format nil "shared subscriptions are for clients: ~s" filter)))
+  (unless (valid-topic-filter-p filter)
+    (error 'mqtt-error :message (format nil "invalid topic filter ~s" filter)))
+  (let ((ls (make-local-subscription filter function)))
+    (with-broker-lock (broker)
+      (setf (broker-local-subscriptions broker)
+            (append (broker-local-subscriptions broker) (list ls)))
+      (when retained
+        (dolist (stored (live-retained broker filter))
+          (mailbox-put (broker-local-mailbox broker)
+                       (cons ls (stored-message-message stored))))))
+    ls))
+
+(defun broker-unsubscribe (broker subscription)
+  "Stop a BROKER-SUBSCRIBE subscription. Returns true if it was active."
+  (with-broker-lock (broker)
+    (when (member subscription (broker-local-subscriptions broker))
+      (setf (broker-local-subscriptions broker)
+            (remove subscription (broker-local-subscriptions broker)))
+      t)))
+
+;;; ------------------------------------------------------------------
+;;; Administration
+
+(defun live-retained (broker filter)
+  "Retained messages on topics FILTER matches, dropping expired ones, sorted
+by topic. Broker lock held."
+  (let ((live '()) (expired '()))
+    (maphash (lambda (topic stored)
+               (cond ((expired-p stored) (push topic expired))
+                     ((topic-matches-p filter topic) (push stored live))))
+             (broker-retained broker))
+    (dolist (topic expired) (remhash topic (broker-retained broker)))
+    (sort live #'string< :key (lambda (s) (message-topic (stored-message-message s))))))
+
+(defun broker-clients (broker)
+  "The connections of the clients currently connected, oldest first. Read
+them with the CONNECTION- functions."
+  (with-broker-lock (broker)
+    (sort (loop for c being the hash-keys of (broker-connections broker)
+                when (eq (conn-state c) :connected) collect c)
+          #'< :key #'conn-connected-at)))
+
+(defun broker-session-ids (broker)
+  "The client identifiers of all sessions, connected or not, sorted."
+  (with-broker-lock (broker)
+    (sort (loop for id being the hash-keys of (broker-sessions broker) collect id)
+          #'string<)))
+
+(defun broker-disconnect-client (broker client-id &key (reason-code #x98))
+  "Disconnect CLIENT-ID with a DISCONNECT carrying REASON-CODE (default 0x98,
+Administrative action). Its session continues as its session expiry says, and
+its will is published. Returns true if the client was connected."
+  (with-broker-lock (broker)
+    (let* ((session (gethash client-id (broker-sessions broker)))
+           (conn (and session (live-connection session))))
+      (when conn
+        (conn-close conn reason-code)
+        t))))
+
+(defun broker-delete-session (broker client-id)
+  "Discard CLIENT-ID's session, disconnecting the client (0x98) if it is
+connected. A pending will is published, as when a session ends. Returns true
+if there was a session."
+  (with-broker-lock (broker)
+    (let ((session (gethash client-id (broker-sessions broker))))
+      (when session
+        (let ((conn (live-connection session)))
+          (if conn
+              ;; Ends the session when the connection is detached.
+              (progn (setf (session-expiry-interval session) 0)
+                     (conn-close conn #x98))
+              (end-session broker session)))
+        t))))
+
+(defun broker-retained-messages (broker &optional (filter "#"))
+  "The retained MESSAGEs on topics FILTER matches, sorted by topic. As with
+subscriptions, # does not match topics starting with $."
+  (with-broker-lock (broker)
+    (mapcar #'stored-message-message (live-retained broker filter))))
+
+(defun broker-clear-retained (broker &optional (filter "#"))
+  "Delete the retained messages on topics FILTER matches. Returns how many."
+  (with-broker-lock (broker)
+    (let ((gone (live-retained broker filter)))
+      (dolist (stored gone)
+        (remhash (message-topic (stored-message-message stored)) (broker-retained broker)))
+      (length gone))))

@@ -1,0 +1,93 @@
+# test.yml
+#
+# SPDX-License-Identifier: MIT
+#
+# Copyright (C) 2026 Matthew Kennedy <burnsidemk@gmail.com>
+#
+# Runs the test suite, the examples and a short fuzz run against the
+# dependency versions pinned in ocicl.csv. openssl and mosquitto are
+# installed so the TLS and interop tests run; the suite skips them when the
+# tools are missing, so the run also fails if anything was skipped.
+
+name: test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SBCL_VERSION: "2.6.8"
+      # sha256 of sbcl-2.6.8-x86-64-linux-binary.tar.bz2. The release's signed
+      # sbcl-2.6.8-crhodes.asc lists the hash of the uncompressed tar instead.
+      SBCL_SHA256: 5391773774b94554a015db9f992370d06937fb6f0cdb0b2142281aebef9e96c1
+      OCICL_VERSION: "2.21.0"
+      # From the release's SHA256SUMS.
+      OCICL_SHA256: a395043d1fe9cdb946a9434340b5965889ad7c8f99e42ce2cebc32038cf692e5
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install openssl and mosquitto
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openssl mosquitto mosquitto-clients bzip2
+          # The interop tests start their own mosquitto on a free port.
+          sudo systemctl stop mosquitto || true
+          command -v openssl mosquitto mosquitto_pub mosquitto_sub
+
+      - name: Install SBCL
+        run: |
+          curl -fsSL --retry 3 -o sbcl.tar.bz2 \
+            "https://downloads.sourceforge.net/project/sbcl/sbcl/${SBCL_VERSION}/sbcl-${SBCL_VERSION}-x86-64-linux-binary.tar.bz2"
+          echo "${SBCL_SHA256}  sbcl.tar.bz2" | sha256sum -c -
+          tar xjf sbcl.tar.bz2
+          (cd "sbcl-${SBCL_VERSION}-x86-64-linux" && sudo sh install.sh)
+          rm -rf sbcl.tar.bz2 "sbcl-${SBCL_VERSION}-x86-64-linux"
+          sbcl --version
+
+      - name: Install ocicl
+        run: |
+          curl -fsSL --retry 3 -o ocicl.tar.gz \
+            "https://github.com/ocicl/ocicl/releases/download/v${OCICL_VERSION}/ocicl-${OCICL_VERSION}-linux-amd64.tar.gz"
+          echo "${OCICL_SHA256}  ocicl.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin"
+          tar xzf ocicl.tar.gz -C "$HOME/.local/bin" ./ocicl
+          rm ocicl.tar.gz
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          # Loads the ocicl runtime and registers the current directory with
+          # ASDF in every SBCL started from it.
+          "$HOME/.local/bin/ocicl" setup > "$HOME/.sbclrc"
+
+      - name: Cache dependencies
+        uses: actions/cache@v6
+        with:
+          path: ocicl
+          key: ocicl-${{ runner.os }}-${{ hashFiles('ocicl.csv') }}
+
+      - name: Install dependencies
+        run: ocicl install
+
+      - name: Test
+        run: |
+          set -o pipefail
+          make test 2>&1 | tee test.log
+
+      - name: Check that no tests were skipped
+        run: |
+          grep -E '^ *Skip: ' test.log
+          grep -Eq '^ *Skip: 0 ' test.log
+
+      - name: Examples
+        run: make examples
+
+      - name: Fuzz
+        run: make fuzz
+        env:
+          FUZZ_CODEC: "50000"
+          FUZZ_BROKER: "500"

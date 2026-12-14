@@ -451,3 +451,131 @@
       (is-true redirected)
       (is (= 1883 (client-effective-port c)))
       (ignore-errors (disconnect c)))))
+
+(test reauthenticate-after-timeout
+  ;; The server holds back its answer to AUTH 0x19. A call that times out
+  ;; leaves the exchange outstanding; the next call waits for it (sending no
+  ;; second AUTH) instead of failing with "already in progress".
+  (let ((auths 0) (release nil))
+    (with-fake-server (port s)
+        (progn (fake-accept s :properties '(:authentication-method "M"))
+               (loop for p = (read-packet s)
+                     while p
+                     do (when (typep p 'auth-packet)
+                          (incf auths)
+                          (loop until release do (sleep 0.01))
+                          (write-packet (make-instance 'auth-packet
+                                                       :properties '(:authentication-method "M"))
+                                        s))))
+      (let ((c (make-client :host "127.0.0.1" :port port :keep-alive 0
+                            :authentication-method "M"
+                            :auth-handler (lambda (&rest args) (declare (ignore args)) nil))))
+        (connect c)
+        (signals mqtt-timeout (reauthenticate c :timeout 0.3))
+        (signals mqtt-timeout (reauthenticate c :timeout 0.3))
+        (bt:make-thread (lambda () (sleep 0.3) (setf release t)))
+        (is (equal "M" (getf (reauthenticate c :timeout 5) :authentication-method)))
+        (is (= 1 auths))
+        ;; With the exchange finished, the next call starts a new one.
+        (is (equal "M" (getf (reauthenticate c :timeout 5) :authentication-method)))
+        (is (= 2 auths))
+        (disconnect c)))))
+
+;;; Backpressure and reconnection
+
+(test receive-message-acknowledges
+  ;; Without ON-MESSAGE, a QoS 1 message is acknowledged only when the
+  ;; application takes it, so the server's flow control (4.9) applies.
+  (let ((got '()) (lock (bt:make-lock)))
+    (with-fake-server (port s)
+        (progn
+          (fake-accept s)
+          (dolist (id '(1 2))
+            (write-packet (make-instance 'publish-packet :topic "t" :qos 1 :id id
+                                                         :payload (princ-to-string id))
+                          s))
+          (loop (let ((p (read-packet s)))
+                  (bt:with-lock-held (lock) (push p got)))))
+      (let ((c (make-client :host "127.0.0.1" :port port :keep-alive 0)))
+        (connect c)
+        (sleep 0.5)
+        (is (null got) "acknowledged before the application took the message")
+        (is (equal "1" (message-payload-string (receive-message c :timeout 5))))
+        (is (wait-until (lambda () (bt:with-lock-held (lock) got))))
+        (is (equal '(1) (mapcar #'packet-id got)))
+        (is (equal "2" (message-payload-string (receive-message c :timeout 5))))
+        (is (wait-until (lambda () (bt:with-lock-held (lock) (= 2 (length got))))))
+        (is (equal '(1 2) (mapcar #'packet-id (reverse got))))
+        (is (every (lambda (p) (typep p 'puback-packet)) got))
+        (disconnect c)))))
+
+(test receive-queue-qos0-limit
+  (with-fake-server (port s)
+      (progn
+        (fake-accept s)
+        (dotimes (i 6)
+          (write-packet (make-instance 'publish-packet :topic "t"
+                                                       :payload (princ-to-string i))
+                        s))
+        (sleep 2))
+    (let ((c (make-client :host "127.0.0.1" :port port :keep-alive 0 :max-queued-messages 3)))
+      (connect c)
+      (sleep 0.5)
+      (is (equal '("0" "1" "2") (payloads (receive-all c))))
+      (disconnect c))))
+
+(test reconnect-gives-up-on-final-refusal
+  (let ((connects 0) (reasons '()) (lock (bt:make-lock)))
+    (with-test-broker (:authenticate (lambda (id user pass)
+                                       (declare (ignore id user pass))
+                                       (bt:with-lock-held (lock) (= 1 (incf connects)))))
+      (let ((c (test-client :client-id "refused" :auto-reconnect t :reconnect-delay 0.1
+                            :on-disconnect (lambda (c e)
+                                             (declare (ignore c))
+                                             (bt:with-lock-held (lock) (push e reasons))))))
+        (connect c)
+        (broker-disconnect-client *broker* "refused" :reason-code #x8B)
+        (is (wait-until (lambda () (bt:with-lock-held (lock) (= 2 (length reasons))))))
+        (destructuring-bind (lost refused) (reverse reasons)
+          (is (typep lost 'disconnected-by-server))
+          (is (typep refused 'connection-refused))
+          (is (eql #x86 (condition-reason-code refused))))
+        (sleep 0.5)
+        (is (= 2 connects) "kept reconnecting after a final refusal")
+        (signals not-connected (publish c "t" "x"))
+        (signals not-connected (subscribe c "t"))
+        (disconnect c)))))
+
+(test reconnect-follows-server-reference
+  ;; A DISCONNECT with 0x9C and a Server Reference (4.11) moves the client at
+  ;; once, without the reconnect delay.
+  (with-test-broker ()
+    (let ((reference (format nil "127.0.0.1:~d" *port*)))
+      (with-fake-server (port s)
+          (progn
+            (fake-accept s)
+            (write-packet (make-instance 'disconnect-packet :reason-code #x9C
+                                                            :properties (list :server-reference
+                                                                              reference))
+                          s)
+            (sleep 1))
+        (let ((c (make-client :host "127.0.0.1" :port port :client-id "moved" :keep-alive 0
+                              :auto-reconnect t :reconnect-delay 30)))
+          (connect c)
+          (is (wait-until (lambda () (broker-conn-for *broker* "moved")) :timeout 5))
+          (is (wait-until (lambda () (connectedp c))))
+          (is (= *port* (client-effective-port c)))
+          (disconnect c))))))
+
+(test reconnecting-client-queues-and-waits
+  (with-test-broker ()
+    (with-test-client (w :client-id "watcher")
+      (subscribe w "q")
+      (with-test-client (c :client-id "flaky" :auto-reconnect t :reconnect-delay 1)
+        (kill-connection c)
+        (is (wait-until (lambda () (not (connectedp c)))))
+        ;; QoS 0 is held for the new connection; SUBSCRIBE waits for it.
+        (is (null (publish c "q" "queued")))
+        (is (equal '(0) (subscribe c "z" :timeout 10)))
+        (is (connectedp c))
+        (is (equal '("queued") (payloads (receive-all w))))))))

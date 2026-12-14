@@ -117,4 +117,23 @@
    #:broker-listener-port
    #:broker-retained-count
    #:broker-session-count
-   #:broker-publish))
+   #:broker-publish
+   #:broker-subscribe
+   #:broker-unsubscribe
+   #:broker-clients
+   #:broker-session-ids
+   #:broker-disconnect-client
+   #:broker-delete-session
+   #:broker-retained-messages
+   #:broker-clear-retained
+   ;; Broker connections, as seen by hooks
+   #:*connection*
+   #:connection-client-id
+   #:connection-username
+   #:connection-peer-address
+   #:connection-peer-port
+   #:connection-peer-certificate
+   #:connection-connected-at
+   #:peer-certificate
+   #:peer-certificate-common-names
+   #:peer-certificate-fingerprint))

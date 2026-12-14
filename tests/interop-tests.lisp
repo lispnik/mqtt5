@@ -89,8 +89,12 @@
               (publish pub "tools/a" "hello" :qos 2
                                              :properties '(:user-properties (("who" . "lisp"))))
               (publish pub "tools/b" "world" :qos 1))
+            ;; In either order: mosquitto_sub hands a QoS 2 message to its
+            ;; callback only at PUBREL, so the QoS 1 message published after
+            ;; it can be printed first.
             (let ((lines (process-output-lines proc)))
-              (is (equal '("tools/a|hello|who:lisp|" "tools/b|world||") lines)
+              (is (equal '("tools/a|hello|who:lisp|" "tools/b|world||")
+                         (sort (copy-list lines) #'string<))
                   "mosquitto_sub output: ~s" lines)))
           ;; Our client receives what mosquitto_pub publishes, with properties.
           (with-test-client (sub :client-id "lisp-sub")

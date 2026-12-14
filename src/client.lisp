@@ -71,6 +71,8 @@
    (connect-timeout :initarg :connect-timeout :initform 30 :reader client-connect-timeout)
    (operation-timeout :initarg :operation-timeout :initform 30
                       :reader client-operation-timeout)
+   (max-queued-messages :initarg :max-queued-messages :initform 10000
+                        :reader client-max-queued-messages)
    ;; Runtime state
    (lock :initform (bt:make-recursive-lock "mqtt5 client") :reader client-lock)
    (cv :initform (bt:make-condition-variable) :reader client-cv)
@@ -103,7 +105,14 @@
    (last-send :initform 0 :accessor client-last-send)
    (ping-sent-at :initform nil :accessor client-ping-sent-at)
    (delivery-mailbox :initform (make-mailbox) :reader client-delivery-mailbox)
+   ;; Items (message ack id gen) for RECEIVE-MESSAGE, which sends the ack.
    (user-queue :initform (make-mailbox) :reader client-user-queue)
+   ;; Acks for queued items go out in arrival order (4.6): ACK-LOCK covers
+   ;; sending one and the count of queued items whose ack is still owed.
+   (ack-lock :initform (bt:make-lock "mqtt5 client acks") :reader client-ack-lock)
+   (queued-unacked :initform 0 :accessor client-queued-unacked)
+   ;; QoS 0 PUBLISH packets made while reconnecting, sent once reconnected.
+   (qos0-queue :initform (make-fifo) :reader client-qos0-queue)
    (reader-thread :initform nil :accessor client-reader-thread)
    (keepalive-thread :initform nil :accessor client-keepalive-thread)
    (delivery-thread :initform nil :accessor client-delivery-thread)
@@ -123,7 +132,8 @@
                                         authentication-method authentication-data
                                         auth-handler on-message on-connect on-disconnect
                                         auto-reconnect reconnect-delay max-reconnect-delay
-                                        resubscribe connect-timeout operation-timeout)
+                                        resubscribe connect-timeout operation-timeout
+                                        max-queued-messages)
   "Create an MQTT v5 client. Nothing happens on the network until CONNECT.
 
 HOST, PORT        Broker address. PORT defaults to 1883, or 8883 with TLS.
@@ -146,20 +156,31 @@ AUTHENTICATION-METHOD, AUTHENTICATION-DATA, AUTH-HANDLER  Enhanced
                   data reason-code) for each server AUTH challenge and returns
                   the response data.
 ON-MESSAGE        (lambda (client message)). Without it, messages are queued for
-                  RECEIVE-MESSAGE.
+                  RECEIVE-MESSAGE, and a QoS 1 or 2 message is acknowledged
+                  when RECEIVE-MESSAGE returns it, so a slow consumer slows
+                  the server down through RECEIVE-MAXIMUM.
 ON-CONNECT        (lambda (client session-present)).
-ON-DISCONNECT     (lambda (client condition-or-nil)).
-AUTO-RECONNECT    Reconnect with exponential backoff (RECONNECT-DELAY up to
-                  MAX-RECONNECT-DELAY seconds) after an unexpected disconnect.
+ON-DISCONNECT     (lambda (client condition-or-nil)). Also called when
+                  AUTO-RECONNECT gives up, with the refusal.
+AUTO-RECONNECT    Reconnect with exponential backoff and jitter (RECONNECT-DELAY
+                  up to MAX-RECONNECT-DELAY seconds) after an unexpected
+                  disconnect. Gives up on a refusal retrying cannot change
+                  (such as 0x86 Bad User Name or Password), and follows a
+                  Server Reference (4.11). Meanwhile publishes are queued, and
+                  SUBSCRIBE and UNSUBSCRIBE wait for the connection.
 RESUBSCRIBE       After reconnecting without a session, re-send subscriptions.
-CONNECT-TIMEOUT, OPERATION-TIMEOUT  Seconds."
+CONNECT-TIMEOUT, OPERATION-TIMEOUT  Seconds.
+MAX-QUEUED-MESSAGES  Limit on QoS 0 messages waiting for RECEIVE-MESSAGE, and
+                  on QoS 0 publishes waiting for a reconnection; beyond it
+                  they are dropped. (QoS 1 and 2 are bounded by flow control.)"
   (declare (ignore host port tls client-id clean-start keep-alive session-expiry-interval
                    username password will user-properties receive-maximum
                    maximum-packet-size topic-alias-maximum auto-topic-alias
                    request-response-information request-problem-information
                    authentication-method authentication-data auth-handler on-message
                    on-connect on-disconnect auto-reconnect reconnect-delay
-                   max-reconnect-delay resubscribe connect-timeout operation-timeout))
+                   max-reconnect-delay resubscribe connect-timeout operation-timeout
+                   max-queued-messages))
   (apply #'make-instance 'client initargs))
 
 (defun client-effective-port (client)
@@ -488,6 +509,7 @@ in their original order (4.4)."
               (spawn "mqtt5 client keepalive" (lambda () (keepalive-loop client gen)))))
       (setf (client-ever-connected client) t)
       (pump-queue client)
+      (send-queued-qos0 client)
       (when (and reconnect (not session-present) (client-resubscribe client))
         (resubscribe-all client))
       (notify client))
@@ -499,8 +521,34 @@ in their original order (4.4)."
           (error (e) (log-event :error "on-connect handler: ~a" e)))))))
 
 (defparameter +max-server-redirects+ 5
-  "How many Server References (4.11) CONNECT follows through
-USE-SERVER-REFERENCE before it stops offering the restart.")
+  "How many Server References (4.11) one CONNECT, or one reconnection, follows
+before it stops.")
+
+(defun client-server (client)
+  "The (host . port) CLIENT connects to."
+  (cons (client-host client) (client-effective-port client)))
+
+(defun reference-server (client reference)
+  "The (host . port) a Server Reference names. Without a port, that server's
+default port."
+  (multiple-value-bind (host port) (parse-server-reference reference)
+    (cons host (or port (if (client-tls client) 8883 1883)))))
+
+(defun redirect-server (client condition tried)
+  "The (host . port) CONDITION's Server Reference names, if CLIENT should
+follow it: never back to a server in TRIED, so servers referring to each other
+cannot keep it going round, and at most +MAX-SERVER-REDIRECTS+ hops."
+  (let* ((reference (condition-server-reference condition))
+         (server (and reference (ignore-errors (reference-server client reference)))))
+    (and server
+         (<= (length tried) +max-server-redirects+)
+         (not (member server tried :test #'equal))
+         server)))
+
+(defun move-client (client server)
+  "Point CLIENT at SERVER, a (host . port)."
+  (setf (slot-value client 'host) (car server)
+        (slot-value client 'port) (cdr server)))
 
 (defun connect (client)
   "Connect CLIENT to its broker. Returns the client and whether the server
@@ -510,19 +558,9 @@ the refusal names another server."
   (when (connectedp client)
     (error 'mqtt-error :message "client is already connected"))
   (setf (client-stopping client) nil)
-  (let ((tried (list (cons (client-host client) (client-effective-port client)))))
-    (labels ((target (reference)
-               ;; A reference without a port means that server's default port.
-               (multiple-value-bind (host port) (parse-server-reference reference)
-                 (cons host (or port (if (client-tls client) 8883 1883)))))
-             (redirect-allowed-p (condition)
-               ;; Never revisit a server, so two servers referring to each
-               ;; other cannot keep us going round, and cap the hops.
-               (let* ((reference (condition-server-reference condition))
-                      (target (and reference (ignore-errors (target reference)))))
-                 (and target
-                      (<= (length tried) +max-server-redirects+)
-                      (not (member target tried :test #'equal))))))
+  (let ((tried (list (client-server client))))
+    (flet ((redirect-allowed-p (condition)
+             (redirect-server client condition tried)))
       (loop
         (restart-case (return-from connect (%connect client))
           (retry-connect ()
@@ -536,10 +574,9 @@ the refusal names another server."
                            (format *query-io* "Server reference (host[:port]): ")
                            (finish-output *query-io*)
                            (list (read-line *query-io*)))
-            (destructuring-bind (host . port) (target reference)
-              (push (cons host port) tried)
-              (setf (slot-value client 'host) host
-                    (slot-value client 'port) port))))))))
+            (let ((server (reference-server client reference)))
+              (push server tried)
+              (move-client client server))))))))
 
 (defun parse-server-reference (reference)
   "The host and port (or NIL) of the first entry in a space separated Server
@@ -573,6 +610,32 @@ Reference (4.11): host, host:port, [IPv6] or [IPv6]:port."
 ;;; ------------------------------------------------------------------
 ;;; Connection loss and reconnection
 
+(defun fail-operations (client condition &key keep-publishes)
+  "Finish outstanding operations with CONDITION as their error. With
+KEEP-PUBLISHES, QoS 1/2 publishes and queued QoS 0 publishes stay for the
+next connection. Client lock held."
+  (dolist (op (loop for op being the hash-values of (client-ops client) collect op))
+    (unless (and keep-publishes (eq (op-kind op) :publish))
+      (finish-op client op :error condition)))
+  (unless keep-publishes
+    (fifo-clear (client-queue client))
+    (fifo-clear (client-qos0-queue client))
+    (setf (client-sent-count client) 0)
+    (maphash (lambda (k op)
+               (declare (ignore k))
+               (finish-op client op :error condition))
+             (client-requests client))
+    (clrhash (client-requests client)))
+  (when (client-reauth-op client)
+    (finish-op client (client-reauth-op client) :error condition)
+    (setf (client-reauth-op client) nil)))
+
+(defun run-on-disconnect (client reason)
+  (let ((fn (client-on-disconnect client)))
+    (when fn
+      (handler-case (funcall fn client reason)
+        (error (e) (log-event :error "on-disconnect handler: ~a" e))))))
+
 (defun connection-ended (client transport gen reason)
   (transport-close transport)
   (let ((fire nil) (reconnect nil))
@@ -583,50 +646,75 @@ Reference (4.11): host, host:port, [IPv6] or [IPv6]:port."
               (client-transport client) nil)
         (incf (client-generation client))
         (setf reconnect (and (client-auto-reconnect client) (not (client-stopping client))))
-        (let ((lost (make-condition 'connection-lost
-                                    :message (if reason (princ-to-string reason) "connection closed"))))
-          (dolist (op (loop for op being the hash-values of (client-ops client) collect op))
-            (when (or (not reconnect) (not (eq (op-kind op) :publish)))
-              (finish-op client op :error lost)))
-          (unless reconnect
-            (fifo-clear (client-queue client))
-            (setf (client-sent-count client) 0)
-            (maphash (lambda (k op)
-                       (declare (ignore k))
-                       (finish-op client op :error lost))
-                     (client-requests client))
-            (clrhash (client-requests client)))
-          (when (client-reauth-op client)
-            (finish-op client (client-reauth-op client) :error lost)
-            (setf (client-reauth-op client) nil)))
+        (fail-operations client
+                         (make-condition 'connection-lost
+                                         :message (if reason
+                                                      (princ-to-string reason)
+                                                      "connection closed"))
+                         :keep-publishes reconnect)
         (when reconnect
           (setf (client-reconnect-thread client)
-                (spawn "mqtt5 client reconnect" (lambda () (reconnect-loop client)))))
+                (spawn "mqtt5 client reconnect"
+                       ;; A DISCONNECT may name another server to use (4.11).
+                       (lambda () (reconnect-loop client :redirect reason)))))
         (notify client)))
     (when fire
       (log-event :info "client ~a disconnected: ~a" (client-client-id client) reason)
-      (let ((fn (client-on-disconnect client)))
-        (when fn
-          (handler-case (funcall fn client reason)
-            (error (e) (log-event :error "on-disconnect handler: ~a" e))))))))
+      (run-on-disconnect client reason))))
 
-(defun reconnect-loop (client)
-  (let ((delay (client-reconnect-delay client)))
+(defparameter +final-refusals+
+  '(#x84 #x85 #x86 #x87 #x8A #x8C #x90 #x95 #x99 #x9A #x9B)
+  "CONNACK reason codes that reconnecting cannot change: they concern the
+client's own protocol version, identifier, credentials, authentication method
+or will. Auto-reconnect gives up on them.")
+
+(defun reconnect-loop (client &key redirect)
+  "Reconnect after an unexpected disconnect, backing off exponentially with
+jitter. REDIRECT is the condition that ended the connection; if it carries a
+Server Reference, try that server first."
+  (let ((delay (client-reconnect-delay client))
+        (tried (list (client-server client))))
     (loop
-      ;; Interruptible sleep.
+      (let ((server (and redirect (redirect-server client redirect tried))))
+        (if server
+            ;; Follow a Server Reference at once, without backing off.
+            (progn (push server tried)
+                   (move-client client server)
+                   (log-event :info "client ~a: following server reference to ~a:~d"
+                              (client-client-id client) (car server) (cdr server)))
+            ;; Interruptible sleep, for between half and all of DELAY so that
+            ;; clients dropped together do not reconnect together.
+            (with-client-lock (client)
+              (let ((deadline (+ (now) (* delay (+ 0.5 (random 0.5))))))
+                (loop until (or (client-stopping client) (>= (now) deadline))
+                      do (bt:condition-wait (client-cv client) (client-lock client)
+                                            :timeout (max 0.01 (- deadline (now)))))))))
+      (setf redirect nil)
       (with-client-lock (client)
-        (let ((deadline (+ (now) delay)))
-          (loop until (or (client-stopping client) (>= (now) deadline))
-                do (bt:condition-wait (client-cv client) (client-lock client)
-                                      :timeout (max 0.01 (- deadline (now))))))
         (when (or (client-stopping client) (connectedp client))
           (return)))
       (handler-case
           (progn (%connect client :reconnect t)
                  (return))
         (error (e)
-          (log-event :warn "client ~a reconnect failed: ~a" (client-client-id client) e)))
+          (log-event :warn "client ~a reconnect failed: ~a" (client-client-id client) e)
+          (cond ((redirect-server client e tried)
+                 (setf redirect e))
+                ((and (typep e 'connection-refused)
+                      (member (condition-reason-code e) +final-refusals+))
+                 (give-up-reconnecting client e)
+                 (return)))))
       (setf delay (min (client-max-reconnect-delay client) (* 2 delay))))))
+
+(defun give-up-reconnecting (client condition)
+  "Stop reconnecting: fail everything waiting for the connection with
+CONDITION and report it to ON-DISCONNECT."
+  (with-client-lock (client)
+    (setf (client-stopping client) t)
+    (fail-operations client condition)
+    (notify client))
+  (log-event :error "client ~a: giving up reconnecting: ~a" (client-client-id client) condition)
+  (run-on-disconnect client condition))
 
 (defun keepalive-loop (client gen)
   (with-client-lock (client)
@@ -834,14 +922,32 @@ Reference (4.11): host, host:port, [IPv6] or [IPv6]:port."
     (let ((item (mailbox-get (client-delivery-mailbox client))))
       (when (eq item :stop) (return))
       (destructuring-bind (message ack id gen) item
-        (when message
-          (let ((fn (client-on-message client)))
-            (if fn
-                (handler-case (funcall fn client message)
-                  (error (e) (log-event :error "on-message handler: ~a" e)))
-                (mailbox-put (client-user-queue client) message))))
-        (when ack
-          (send-ack client gen ack id))))))
+        (if (client-on-message client)
+            (progn
+              (when message
+                (handler-case (funcall (client-on-message client) client message)
+                  (error (e) (log-event :error "on-message handler: ~a" e))))
+              (when ack
+                (send-ack client gen ack id)))
+            (queue-for-receive client item))))))
+
+(defun queue-for-receive (client item)
+  "Queue ITEM for RECEIVE-MESSAGE, which acknowledges it. An item with no
+message (a response consumed by REQUEST) is acknowledged here, unless earlier
+items still owe their acknowledgements, which must go first (4.6)."
+  (destructuring-bind (message ack id gen) item
+    (bt:with-lock-held ((client-ack-lock client))
+      (cond
+        ((and (null message) (zerop (client-queued-unacked client)))
+         (when ack (send-ack client gen ack id)))
+        ((and message (null ack)
+              (>= (mailbox-count (client-user-queue client))
+                  (client-max-queued-messages client)))
+         (log-event :warn "client ~a: receive queue full; dropping QoS 0 message on ~s"
+                    (client-client-id client) (message-topic message)))
+        ((or message ack)
+         (when ack (incf (client-queued-unacked client)))
+         (mailbox-put (client-user-queue client) item))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Public operations
@@ -921,16 +1027,14 @@ sent after reconnection."
       (if (zerop qos)
           (when (with-client-lock (client)
                   (when (publish-within-limits-p client qos retain)
-                    (unless (connectedp client) (error 'not-connected))
-                    (%send-publish client packet)
+                    (cond ((connectedp client) (%send-publish client packet))
+                          ((reconnecting-p client) (queue-qos0-publish client packet))
+                          (t (error 'not-connected)))
                     t))
             (return nil))
           (let ((op (with-client-lock (client)
                       (when (publish-within-limits-p client qos retain)
-                        (unless (or (connectedp client)
-                                    (and (client-auto-reconnect client)
-                                         (client-ever-connected client)
-                                         (not (client-stopping client))))
+                        (unless (or (connectedp client) (reconnecting-p client))
                           (error 'not-connected))
                         (setf (packet-id packet) (allocate-packet-id client))
                         (let ((limit (client-server-maximum-packet-size client)))
@@ -946,6 +1050,53 @@ sent after reconnection."
                           op)))))
             (when op
               (return (if wait (wait-op client op timeout) op))))))))
+
+(defun reconnecting-p (client)
+  "True while AUTO-RECONNECT is working to restore a lost connection. Client
+lock held."
+  (and (not (connectedp client))
+       (client-auto-reconnect client)
+       (client-ever-connected client)
+       (not (client-stopping client))))
+
+(defun queue-qos0-publish (client packet)
+  "Hold a QoS 0 PUBLISH until the client reconnects. Client lock held."
+  (if (>= (fifo-count (client-qos0-queue client)) (client-max-queued-messages client))
+      (log-event :warn "client ~a: reconnect queue full; dropping QoS 0 message on ~s"
+                 (client-client-id client) (packet-topic packet))
+      (fifo-push (client-qos0-queue client) packet)))
+
+(defun send-queued-qos0 (client)
+  "Send the QoS 0 publishes made while reconnecting. Client lock held."
+  (handler-case
+      (loop until (fifo-empty-p (client-qos0-queue client))
+            do (%send-publish client (fifo-pop (client-qos0-queue client))))
+    (mqtt-error () nil)))
+
+(defun await-connection (client timeout kind)
+  "Return once CLIENT is connected, waiting up to TIMEOUT seconds while it
+reconnects. Signals NOT-CONNECTED if it is not reconnecting, and MQTT-TIMEOUT
+(with CONTINUE-WAITING) if TIMEOUT passes."
+  (let ((timeout (or timeout (client-operation-timeout client))))
+    (loop
+      (let* ((deadline (and timeout (+ (now) timeout)))
+             (status (with-client-lock (client)
+                       (loop
+                         (cond ((connectedp client) (return :connected))
+                               ((not (reconnecting-p client)) (return :not-connected))
+                               ((and deadline (>= (now) deadline)) (return :timeout)))
+                         (bt:condition-wait (client-cv client) (client-lock client)
+                                            :timeout (if deadline
+                                                         (max 0.01 (min 1 (- deadline (now))))
+                                                         1))))))
+        (ecase status
+          (:connected (return))
+          (:not-connected (error 'not-connected))
+          (:timeout
+           (restart-case (error 'mqtt-timeout :operation kind)
+             (continue-waiting (&optional seconds)
+               :report (lambda (s) (format s "Keep waiting for the client to reconnect."))
+               (when seconds (setf timeout seconds))))))))))
 
 (defun publish-within-limits-p (client qos retain)
   "True if the server's CONNACK limits allow a publish at QOS with RETAIN.
@@ -978,6 +1129,7 @@ Client lock held."
       (error 'mqtt-error :message (format nil "invalid topic filter ~s" filter)))))
 
 (defun send-and-wait (client op packet timeout)
+  (await-connection client timeout (op-kind op))
   (with-client-lock (client)
     (unless (connectedp client) (error 'not-connected))
     (setf (packet-id packet) (allocate-packet-id client)
@@ -1052,28 +1204,59 @@ reason codes and the UNSUBACK properties."
 
 (defun receive-message (client &key timeout)
   "Return the next message received while no ON-MESSAGE handler is set, or NIL
-after TIMEOUT seconds (NIL waits forever)."
-  (values (mailbox-get (client-user-queue client) :timeout timeout)))
+after TIMEOUT seconds (NIL waits forever). A QoS 1 or 2 message is
+acknowledged to the server as it is returned."
+  (let ((deadline (and timeout (+ (now) timeout))))
+    (loop
+      (multiple-value-bind (item found)
+          (mailbox-get (client-user-queue client)
+                       :timeout (and deadline (max 0 (- deadline (now)))))
+        (unless found (return nil))
+        (destructuring-bind (message ack id gen) item
+          (when ack
+            (bt:with-lock-held ((client-ack-lock client))
+              (send-ack client gen ack id)
+              (decf (client-queued-unacked client))))
+          (when message (return message)))))))
 
 (defun reauthenticate (client &key data timeout)
   "Start enhanced re-authentication (4.12.1) with the connection's
-authentication method. Returns the properties of the server's final AUTH."
+authentication method. Returns the properties of the server's final AUTH.
+
+If an earlier call gave up waiting (it timed out) and the server has not
+finished that exchange yet, this waits for that exchange instead of starting a
+second one, and DATA is not sent."
   (let ((method (client-authentication-method client))
-        (op (make-op :reauth)))
+        (op nil))
     (unless method
       (error 'mqtt-error :message "client has no authentication method"))
     (with-client-lock (client)
       (unless (connectedp client) (error 'not-connected))
-      (when (client-reauth-op client)
-        (error 'mqtt-error :message "re-authentication already in progress"))
-      (setf (client-reauth-op client) op)
-      (%send client (make-instance 'auth-packet
-                                   :reason-code #x19
-                                   :properties (list* :authentication-method method
-                                                      (when data
-                                                        (list :authentication-data
-                                                              (payload-octets data)))))))
-    (wait-op client op timeout)))
+      (let ((pending (client-reauth-op client)))
+        (cond ((null pending)
+               (setf op (make-op :reauth)
+                     (client-reauth-op client) op)
+               (%send client (make-instance 'auth-packet
+                                            :reason-code #x19
+                                            :properties (list* :authentication-method method
+                                                               (when data
+                                                                 (list :authentication-data
+                                                                       (payload-octets data)))))))
+              ;; Still outstanding at the server: sending another AUTH 0x19
+              ;; mid-exchange would confuse it, and a late answer must still
+              ;; find this operation.
+              ((eq (op-state pending) :abandoned)
+               (setf (op-state pending) :waiting
+                     op pending))
+              (t (error 'mqtt-error :message "re-authentication already in progress")))))
+    (let ((done nil))
+      (unwind-protect
+           (multiple-value-prog1 (wait-op client op timeout)
+             (setf done t))
+        (unless done
+          (with-client-lock (client)
+            (unless (op-done op)
+              (setf (op-state op) :abandoned))))))))
 
 (defun request (client topic payload &key response-topic (qos 1) properties timeout)
   "Publish a request and wait for the response (4.10). The response is the

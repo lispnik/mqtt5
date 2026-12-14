@@ -13,7 +13,7 @@
                 #:client-transport #:transport-io-mode #:transport-shutdown
                 #:broker-connections #:conn-client-id #:conn-transport
                 #:with-broker-lock #:parse-server-reference
-                #:client-effective-port)
+                #:client-effective-port #:conn-outbox #:mailbox-count)
   (:export #:run-tests))
 
 (in-package #:mqtt5/tests)
