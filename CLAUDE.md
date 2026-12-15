@@ -49,7 +49,7 @@ Four ASDF systems, all in `mqtt5.asd`: `mqtt5` (core, depends only on usocket an
 Layers, bottom up:
 
 - **`buffer` / `utf8` / `properties` / `packets` / `codec`**: the wire format. Packets are CLOS objects with generic accessors (`packet-id` works on any packet that has one). Properties are a keyword plist; only `:user-properties` (list of `(name . value)` conses) and `:subscription-identifiers` (list of integers) hold lists. Decoding errors signal `mqtt-protocol-violation` subclasses carrying the MQTT reason code, which the broker and client turn into CONNACK/DISCONNECT codes.
-- **`topics`**: topic validation and matching, shared-subscription parsing, and the subscription trie the broker uses.
+- **`topics`**: topic validation and matching, shared-subscription parsing, and the subscription trie the broker uses. Code that walks topic levels must be iterative: a 65535-byte topic can have 32768 levels, and recursing once per level overflows a thread's stack and kills the broker.
 - **`transport`**: a byte transport over plain TCP or a TLS backend. Client and broker both sit on top of it.
 - **`client`** and **`broker`**: independent of each other; both are built on the codec and transport only.
 
@@ -63,7 +63,8 @@ A TLS backend is an object registered with `register-tls-backend` that implement
 Transport rules that the client and broker both rely on:
 
 - Exactly one thread reads a transport. Any thread may send, serialized by the transport's send lock.
-- Only the reader thread calls `transport-close`, after its loop ends. Other threads call `transport-shutdown` to wake it.
+- Only the reader thread calls `transport-close`, after its loop ends. Other threads call `transport-shutdown` to wake it, optionally passing a condition saying why, which the client reports to `:on-disconnect`.
+- A send can block forever on a peer that stops reading, and the client sends while holding its lock. `watch-writes` registers a transport with a process-wide watchdog thread that shuts it down when a send makes no progress for its write timeout; both the client and the broker use it. Don't add a blocking send that bypasses `transport-send-octets`.
 
 The core never references cl+ssl or pure-tls symbols. Keep it that way so `mqtt5` loads without either.
 

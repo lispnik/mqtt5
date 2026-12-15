@@ -126,6 +126,7 @@
    #:broker-delete-session
    #:broker-retained-messages
    #:broker-clear-retained
+   #:broker-stats
    ;; Broker connections, as seen by hooks
    #:*connection*
    #:connection-client-id

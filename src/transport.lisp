@@ -128,7 +128,12 @@ presented none.")
    (send-lock :initform (bt:make-lock "mqtt5 transport") :reader transport-send-lock)
    (closed :initform nil :accessor transport-closed-p)
    (shut :initform nil :accessor transport-shut-p)
-   (peer :initarg :peer :initform nil :reader transport-peer)))
+   (peer :initarg :peer :initform nil :reader transport-peer)
+   ;; While a send is in progress, when it last made progress; else NIL.
+   (send-progress :initform nil :accessor transport-send-progress)
+   (write-timeout :initform nil :accessor transport-write-timeout)
+   ;; Why TRANSPORT-SHUTDOWN was called, if the caller said: a condition.
+   (shut-reason :initform nil :accessor transport-shut-reason)))
 
 (defmethod print-object ((tr transport) stream)
   (print-unreadable-object (tr stream :type t :identity t)
@@ -186,21 +191,71 @@ of MAKE-TLS-OPTIONS arguments)."
            (setf ok t))
       (unless ok (ignore-errors (usocket:socket-close sock))))))
 
+(defconstant +send-chunk+ 16384
+  "Bytes written between progress marks, for the write timeout.")
+
 (defun transport-send-octets (transport octets)
   "Write OCTETS and flush. Signals CONNECTION-LOST if the transport is closed or
-the write fails."
+the write fails, including when the write timeout shuts it down."
   (bt:with-lock-held ((transport-send-lock transport))
     (when (or (transport-closed-p transport) (transport-shut-p transport))
       (error 'connection-lost :message "transport is closed"))
     (handler-case
         (let ((stream (transport-stream transport)))
-          (write-sequence octets stream)
-          (finish-output stream))
+          (unwind-protect
+               (progn
+                 ;; In chunks, so a large packet going out slowly is not
+                 ;; mistaken for a stalled one.
+                 (loop for start from 0 below (length octets) by +send-chunk+
+                       do (setf (transport-send-progress transport) (now))
+                          (write-sequence octets stream
+                                          :start start
+                                          :end (min (length octets) (+ start +send-chunk+))))
+                 (setf (transport-send-progress transport) (now))
+                 (finish-output stream))
+            (setf (transport-send-progress transport) nil)))
       (error (e)
         (setf (transport-shut-p transport) t)
         (ignore-errors (usocket:socket-shutdown (transport-socket transport) :io))
-        (error 'connection-lost :message (princ-to-string e)))))
+        (error (or (transport-shut-reason transport)
+                   (make-condition 'connection-lost :message (princ-to-string e)))))))
   octets)
+
+;;; Write timeouts. A peer that stops reading leaves a sender blocked in the
+;;; kernel indefinitely: TCP gives up only if the peer vanishes, and only after
+;;; many minutes. One watchdog thread shuts down any watched transport whose
+;;; current send has made no progress for its WRITE-TIMEOUT, which fails the
+;;; send and wakes the reader, as a lost connection does.
+
+(defvar *write-watch-lock* (bt:make-lock "mqtt5 write watchdog"))
+(defvar *write-watched* '())
+(defvar *write-watchdog* nil)
+
+(defun watch-writes (transport seconds)
+  "Shut TRANSPORT down if a send on it makes no progress for SECONDS. NIL
+SECONDS does nothing. TRANSPORT-CLOSE stops watching."
+  (when seconds
+    (setf (transport-write-timeout transport) seconds)
+    (bt:with-lock-held (*write-watch-lock*)
+      (push transport *write-watched*)
+      (unless (and *write-watchdog* (bt:thread-alive-p *write-watchdog*))
+        (setf *write-watchdog*
+              (bt:make-thread #'write-watchdog-loop :name "mqtt5 write watchdog")))))
+  transport)
+
+(defun write-watchdog-loop ()
+  (loop
+    (sleep 0.25)
+    (let ((now (now)))
+      (dolist (tr (bt:with-lock-held (*write-watch-lock*) (copy-list *write-watched*)))
+        (let ((progress (transport-send-progress tr))
+              (timeout (transport-write-timeout tr)))
+          (when (and progress timeout (> (- now progress) timeout)
+                     (not (transport-shut-p tr)))
+            (log-event :warn "~a: no write progress for ~ds; closing" tr timeout)
+            (transport-shutdown
+             tr (make-condition 'connection-lost
+                                :message (format nil "no write progress for ~ds" timeout)))))))))
 
 (defun transport-send-packet (transport packet)
   (transport-send-octets transport (encode-packet packet)))
@@ -217,7 +272,8 @@ buffer, where a TLS library reading the descriptor directly never sees them."
   (usocket:wait-for-input socket :timeout timeout :ready-only t))
 
 (defun transport-read-packet (transport &key maximum-packet-size)
-  "Read the next packet. Returns NIL at end of stream or after shutdown."
+  "Read the next packet, and its size in bytes. Returns NIL at end of stream or
+after shutdown."
   (let ((stream (transport-stream transport)))
     (ecase (transport-io-mode transport)
       (:full-duplex
@@ -230,9 +286,10 @@ buffer, where a TLS library reading the descriptor directly never sees them."
            (let ((packet
                    (bt:with-lock-held ((transport-send-lock transport))
                      (when (listen stream)
-                       (list (read-packet stream :maximum-packet-size maximum-packet-size))))))
+                       (multiple-value-list
+                        (read-packet stream :maximum-packet-size maximum-packet-size))))))
              (when packet
-               (return (car packet))))
+               (return (values-list packet))))
            (if (socket-wait-readable (transport-socket transport) 0.5)
                ;; Readable but no application data yet (a partial TLS record
                ;; or a post-handshake message). Avoid spinning.
@@ -240,16 +297,21 @@ buffer, where a TLS library reading the descriptor directly never sees them."
                  (sleep 0.005))
                (setf idle-spins 0))))))))
 
-(defun transport-shutdown (transport)
-  "Wake the reader and make further sends fail, without freeing anything."
+(defun transport-shutdown (transport &optional reason)
+  "Wake the reader and make further sends fail, without freeing anything.
+REASON, a condition, is kept for the reader to report."
   (unless (transport-shut-p transport)
-    (setf (transport-shut-p transport) t)
+    (setf (transport-shut-reason transport) reason
+          (transport-shut-p transport) t)
     (ignore-errors (usocket:socket-shutdown (transport-socket transport) :io))))
 
 (defun transport-close (transport)
   "Release the transport. Only the reader thread (or the thread that opened the
 transport, before a reader exists) may call this."
   (transport-shutdown transport)
+  (when (transport-write-timeout transport)
+    (bt:with-lock-held (*write-watch-lock*)
+      (setf *write-watched* (delete transport *write-watched*))))
   (bt:with-lock-held ((transport-send-lock transport))
     (unless (transport-closed-p transport)
       (setf (transport-closed-p transport) t)

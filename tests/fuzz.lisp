@@ -96,7 +96,10 @@
                                      :properties '(:session-expiry-interval 0 :server-reference "x"))
    (make-instance 'disconnect-packet)
    (make-instance 'auth-packet :reason-code #x18
-                               :properties '(:authentication-method "M" :authentication-data #(1)))))
+                               :properties '(:authentication-method "M" :authentication-data #(1)))
+   ;; Deeper than the broker's default MAX-TOPIC-LEVELS (128).
+   (make-instance 'subscribe-packet :id 11 :subscriptions (list (make-subscription (deep-topic 200))))
+   (make-instance 'publish-packet :topic (deep-topic 200) :qos 1 :id 5 :payload "deep")))
 
 (defvar *corpus* (mapcar #'encode-packet (corpus-packets)))
 

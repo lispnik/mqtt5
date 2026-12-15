@@ -73,6 +73,7 @@
                       :reader client-operation-timeout)
    (max-queued-messages :initarg :max-queued-messages :initform 10000
                         :reader client-max-queued-messages)
+   (write-timeout :initarg :write-timeout :initform 30 :reader client-write-timeout)
    ;; Runtime state
    (lock :initform (bt:make-recursive-lock "mqtt5 client") :reader client-lock)
    (cv :initform (bt:make-condition-variable) :reader client-cv)
@@ -102,6 +103,8 @@
    (inbound-aliases :initform (make-hash-table) :reader client-inbound-aliases)
    (outbound-aliases :initform (make-hash-table :test 'equal) :reader client-outbound-aliases)
    (subscriptions :initform (make-hash-table :test 'equal) :reader client-subscriptions)
+   ;; SUBSCRIBE :HANDLERs: full filter -> (filter-to-match . function).
+   (handlers :initform (make-hash-table :test 'equal) :reader client-handlers)
    (last-send :initform 0 :accessor client-last-send)
    (ping-sent-at :initform nil :accessor client-ping-sent-at)
    (delivery-mailbox :initform (make-mailbox) :reader client-delivery-mailbox)
@@ -133,7 +136,7 @@
                                         auth-handler on-message on-connect on-disconnect
                                         auto-reconnect reconnect-delay max-reconnect-delay
                                         resubscribe connect-timeout operation-timeout
-                                        max-queued-messages)
+                                        max-queued-messages write-timeout)
   "Create an MQTT v5 client. Nothing happens on the network until CONNECT.
 
 HOST, PORT        Broker address. PORT defaults to 1883, or 8883 with TLS.
@@ -172,7 +175,11 @@ RESUBSCRIBE       After reconnecting without a session, re-send subscriptions.
 CONNECT-TIMEOUT, OPERATION-TIMEOUT  Seconds.
 MAX-QUEUED-MESSAGES  Limit on QoS 0 messages waiting for RECEIVE-MESSAGE, and
                   on QoS 0 publishes waiting for a reconnection; beyond it
-                  they are dropped. (QoS 1 and 2 are bounded by flow control.)"
+                  they are dropped. (QoS 1 and 2 are bounded by flow control.)
+WRITE-TIMEOUT     Seconds a send may make no progress before the connection is
+                  treated as lost (default 30; NIL waits forever). A server
+                  that stops reading would otherwise block the client, keep
+                  alive included, until TCP gives up."
   (declare (ignore host port tls client-id clean-start keep-alive session-expiry-interval
                    username password will user-properties receive-maximum
                    maximum-packet-size topic-alias-maximum auto-topic-alias
@@ -180,7 +187,7 @@ MAX-QUEUED-MESSAGES  Limit on QoS 0 messages waiting for RECEIVE-MESSAGE, and
                    authentication-method authentication-data auth-handler on-message
                    on-connect on-disconnect auto-reconnect reconnect-delay
                    max-reconnect-delay resubscribe connect-timeout operation-timeout
-                   max-queued-messages))
+                   max-queued-messages write-timeout))
   (apply #'make-instance 'client initargs))
 
 (defun client-effective-port (client)
@@ -400,9 +407,11 @@ the lock held."
           (t (protocol-violation "expected CONNACK, got ~a" (packet-kind packet))))))))
 
 (defun %connect (client &key reconnect)
-  (let* ((transport (open-transport (client-host client) (client-effective-port client)
-                                    :tls (client-tls client)
-                                    :connect-timeout (client-connect-timeout client)))
+  (let* ((transport (watch-writes (open-transport (client-host client)
+                                                 (client-effective-port client)
+                                                 :tls (client-tls client)
+                                                 :connect-timeout (client-connect-timeout client))
+                                 (client-write-timeout client)))
          (clean-start (if reconnect nil (client-clean-start client)))
          (connack nil)
          (ok nil))
@@ -415,7 +424,10 @@ the lock held."
                       (%send client (make-instance 'disconnect-packet
                                                    :reason-code (error-reason-code e))
                              :transport transport))
-                     (error e))))
+                     (error e))
+                   ;; A reset or similar while waiting for CONNACK.
+                   ((or stream-error usocket:socket-error) (e)
+                     (error 'connection-lost :message (princ-to-string e)))))
            (when (reason-code-error-p (packet-reason-code connack))
              (error 'connection-refused :reason-code (packet-reason-code connack)
                                         :properties (packet-properties connack)))
@@ -727,7 +739,9 @@ CONDITION and report it to ON-DISCONNECT."
         (cond
           ((and sent-at (> (- now sent-at) ka))
            (log-event :warn "client ~a: no PINGRESP within ~ds" (client-client-id client) ka)
-           (transport-shutdown (client-transport client))
+           (transport-shutdown (client-transport client)
+                               (make-condition 'connection-lost
+                                               :message (format nil "no PINGRESP within ~ds" ka)))
            (return))
           ((and (not sent-at) (>= (- now (client-last-send client)) ka))
            (handler-case
@@ -755,7 +769,9 @@ CONDITION and report it to ON-DISCONNECT."
                 :transport transport)))
       (error (e)
         (setf reason e)))
-    (connection-ended client transport gen reason)))
+    ;; A transport we shut down ourselves (keep alive, write timeout) ends
+    ;; the read quietly; report why.
+    (connection-ended client transport gen (or reason (transport-shut-reason transport)))))
 
 (defgeneric handle-packet (client packet gen))
 
@@ -922,14 +938,26 @@ CONDITION and report it to ON-DISCONNECT."
     (let ((item (mailbox-get (client-delivery-mailbox client))))
       (when (eq item :stop) (return))
       (destructuring-bind (message ack id gen) item
-        (if (client-on-message client)
-            (progn
-              (when message
-                (handler-case (funcall (client-on-message client) client message)
-                  (error (e) (log-event :error "on-message handler: ~a" e))))
-              (when ack
-                (send-ack client gen ack id)))
-            (queue-for-receive client item))))))
+        (let ((handlers (and message (matching-handlers client (message-topic message)))))
+          (cond
+            (handlers
+             (dolist (fn handlers)
+               (handler-case (funcall fn client message)
+                 (error (e) (log-event :error "subscription handler: ~a" e))))
+             (when ack (send-ack client gen ack id)))
+            ((client-on-message client)
+             (when message
+               (handler-case (funcall (client-on-message client) client message)
+                 (error (e) (log-event :error "on-message handler: ~a" e))))
+             (when ack
+               (send-ack client gen ack id)))
+            (t (queue-for-receive client item))))))))
+
+(defun matching-handlers (client topic)
+  "The SUBSCRIBE handlers whose filters match TOPIC."
+  (with-client-lock (client)
+    (loop for (filter . fn) being the hash-values of (client-handlers client)
+          when (topic-matches-p filter topic) collect fn)))
 
 (defun queue-for-receive (client item)
   "Queue ITEM for RECEIVE-MESSAGE, which acknowledges it. An item with no
@@ -1143,30 +1171,68 @@ Client lock held."
   (wait-op client op timeout))
 
 (defun subscribe (client subscriptions &key (qos 0) subscription-identifier user-properties
-                                            timeout)
+                                            timeout handler)
   "Subscribe to one or more topic filters. SUBSCRIPTIONS is a filter string, a
 list (filter &key qos no-local retain-as-published retain-handling), a
 SUBSCRIPTION, or a list of these. QOS is the default for bare strings.
 Returns the list of reason codes (granted QoS, or a failure code) and the
-SUBACK properties."
-  (let ((subs (normalize-subscriptions subscriptions qos)))
+SUBACK properties.
+
+HANDLER, a function of (client message), receives the messages whose topics
+these filters match, instead of ON-MESSAGE or RECEIVE-MESSAGE. It runs on the
+delivery thread like ON-MESSAGE, and a message matching several handlers'
+filters goes to each. It replaces any handler the filters had, stays across
+reconnections, and is removed by UNSUBSCRIBE. Without HANDLER, a filter keeps
+the handler it has."
+  (let ((subs (normalize-subscriptions subscriptions qos))
+        (done nil))
     (dolist (s subs) (check-filter (subscription-filter s)))
-    (let* ((props (append (when subscription-identifier
-                            (list :subscription-identifiers (list subscription-identifier)))
-                          (when user-properties
-                            (list :user-properties user-properties))))
-           (result (send-and-wait client (make-op :subscribe)
-                                  (make-instance 'subscribe-packet :subscriptions subs
-                                                                   :properties props)
-                                  timeout))
-           (codes (first result)))
-      (with-client-lock (client)
-        (loop for s in subs
-              for rc in codes
-              unless (reason-code-error-p rc)
-                do (setf (gethash (subscription-filter s) (client-subscriptions client))
-                         (cons s subscription-identifier))))
-      (values codes (second result)))))
+    (let ((previous '()))
+      (when handler
+        ;; Before the SUBSCRIBE goes out: retained messages follow the SUBACK
+        ;; at once.
+        (with-client-lock (client)
+          (dolist (s subs)
+            (let ((filter (subscription-filter s)))
+              (push (cons filter (gethash filter (client-handlers client))) previous)
+              (setf (gethash filter (client-handlers client))
+                    (cons (handler-match-filter filter) handler))))))
+      (flet ((restore (filter)
+               (let ((old (cdr (assoc filter previous :test #'equal))))
+                 (if old
+                     (setf (gethash filter (client-handlers client)) old)
+                     (remhash filter (client-handlers client))))))
+        (unwind-protect
+             (let* ((props (append (when subscription-identifier
+                                     (list :subscription-identifiers
+                                           (list subscription-identifier)))
+                                   (when user-properties
+                                     (list :user-properties user-properties))))
+                    (result (send-and-wait client (make-op :subscribe)
+                                           (make-instance 'subscribe-packet
+                                                          :subscriptions subs
+                                                          :properties props)
+                                           timeout))
+                    (codes (first result)))
+               (with-client-lock (client)
+                 (loop for s in subs
+                       for rc in codes
+                       do (if (reason-code-error-p rc)
+                              (when handler (restore (subscription-filter s)))
+                              (setf (gethash (subscription-filter s)
+                                             (client-subscriptions client))
+                                    (cons s subscription-identifier)))))
+               (setf done t)
+               (values codes (second result)))
+          (unless (or done (null handler))
+            (with-client-lock (client)
+              (dolist (s subs) (restore (subscription-filter s))))))))))
+
+(defun handler-match-filter (filter)
+  "The filter a handler for FILTER matches topics against: without the
+$share/NAME/ prefix of a shared subscription."
+  (multiple-value-bind (share-name real) (parse-shared-subscription filter)
+    (if (and share-name (not (eq share-name :invalid))) real filter)))
 
 (defun unsubscribe (client filters &key user-properties timeout)
   "Unsubscribe from FILTERS (a string or list of strings). Returns the list of
@@ -1180,7 +1246,9 @@ reason codes and the UNSUBACK properties."
                                                                    user-properties)))
                                 timeout)))
     (with-client-lock (client)
-      (dolist (f filters) (remhash f (client-subscriptions client))))
+      (dolist (f filters)
+        (remhash f (client-subscriptions client))
+        (remhash f (client-handlers client))))
     (values (first result) (second result))))
 
 (defun resubscribe-all (client)

@@ -178,3 +178,40 @@ or NIL."
                     (is (equalp expected (peer-certificate-fingerprint seen))
                         "~a broker: fingerprint ~a" server
                         (hex (peer-certificate-fingerprint seen))))))))))))
+
+(test tls-write-timeout
+  ;; The write timeout must also unblock a TLS send: cl+ssl's polled writes
+  ;; and pure-tls's blocking ones.
+  (if (not (ensure-pki))
+      (skip "openssl is not available")
+      (dolist (client '(:cl+ssl :pure-tls))
+        (clear-tls-session-cache)
+        (let* ((listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t
+                                                               :element-type '(unsigned-byte 8)))
+               (port (usocket:get-local-port listener))
+               (server (bt:make-thread
+                        (lambda ()
+                          (let* ((sock (usocket:socket-accept listener
+                                                              :element-type '(unsigned-byte 8)))
+                                 (tr (make-tls-socket-transport sock (server-tls :pure-tls)
+                                                                :server t :timeout 10)))
+                            (transport-read-packet tr)
+                            (transport-send-packet tr (make-instance 'connack-packet))
+                            ;; Stop reading.
+                            (sleep 15)
+                            (transport-close tr)))
+                        :name "stalled TLS server")))
+          (unwind-protect
+               (let ((c (make-client :host "localhost" :port port :keep-alive 0 :write-timeout 1
+                                     :connect-timeout 10
+                                     :tls (client-tls client :cert nil)))
+                     (payload (make-array 65536 :element-type '(unsigned-byte 8))))
+                 (connect c)
+                 (let ((start (get-internal-real-time)))
+                   (signals connection-lost (loop repeat 10000 do (publish c "t" payload))
+                     "~a client" client)
+                   (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 8)
+                       "~a client took too long" client))
+                 (ignore-errors (disconnect c)))
+            (usocket:socket-close listener)
+            (bt:destroy-thread server))))))

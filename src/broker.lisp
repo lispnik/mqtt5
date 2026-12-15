@@ -38,6 +38,30 @@
   (state :publish)                    ; :publish (awaiting PUBACK/PUBREC) or :pubrel
   (seq 0))
 
+(defstruct (counters (:constructor make-counters))
+  "Cumulative broker statistics (BROKER-STATS). Some are counted outside the
+broker lock, by connection threads, so they are words updated atomically."
+  (connections-accepted 0 :type sb-ext:word)
+  (connections-rejected 0 :type sb-ext:word) ; MAX-PENDING-CONNECTIONS
+  (connects 0 :type sb-ext:word)
+  (connects-refused 0 :type sb-ext:word)
+  (packets-received 0 :type sb-ext:word)
+  (packets-sent 0 :type sb-ext:word)
+  (bytes-received 0 :type sb-ext:word)
+  (bytes-sent 0 :type sb-ext:word)
+  (messages-received 0 :type sb-ext:word)    ; PUBLISH packets from clients
+  (messages-sent 0 :type sb-ext:word)        ; PUBLISH packets to clients
+  (messages-dropped 0 :type sb-ext:word)     ; full queues, oversized for the client
+  (quota-refusals 0 :type sb-ext:word)       ; 0x97 and 0x96 answers
+  (protocol-errors 0 :type sb-ext:word)
+  (keep-alive-timeouts 0 :type sb-ext:word))
+
+(defmacro count-stat (broker name &optional (n 1))
+  "Add N to the counter NAME (a COUNTERS slot name) of BROKER."
+  `(sb-ext:atomic-incf (,(intern (format nil "COUNTERS-~a" name) '#:mqtt5)
+                        (broker-counters ,broker))
+                       ,n))
+
 (defstruct (local-subscription (:constructor make-local-subscription (filter function)))
   "An in-process subscriber made by BROKER-SUBSCRIBE."
   filter function)
@@ -95,15 +119,33 @@
    (on-connect :initarg :on-connect :reader broker-on-connect)
    (on-disconnect :initarg :on-disconnect :reader broker-on-disconnect)
    (on-publish :initarg :on-publish :reader broker-on-publish)
+   ;; Resource limits; NIL is unlimited.
+   (max-connections :initarg :max-connections :reader broker-max-connections)
+   (max-sessions :initarg :max-sessions :reader broker-max-sessions)
+   (max-subscriptions :initarg :max-subscriptions :reader broker-max-subscriptions)
+   (max-retained-messages :initarg :max-retained-messages :reader broker-max-retained-messages)
+   (max-topic-levels :initarg :max-topic-levels :reader broker-max-topic-levels)
+   (max-publish-rate :initarg :max-publish-rate :reader broker-max-publish-rate)
+   (max-pending-connections :initarg :max-pending-connections
+                            :reader broker-max-pending-connections)
+   (write-timeout :initarg :write-timeout :reader broker-write-timeout)
+   ;; Accepted connections that have not yet completed CONNECT.
+   (pending-count :initform 0 :accessor broker-pending-count)
+   (pending-warned-at :initform 0 :accessor broker-pending-warned-at)
    ;; In-process subscribers (BROKER-SUBSCRIBE) and the thread that calls them.
    (local-subscriptions :initform '() :accessor broker-local-subscriptions)
-   (local-mailbox :initform (make-mailbox) :reader broker-local-mailbox))
+   (local-mailbox :initform (make-mailbox) :reader broker-local-mailbox)
+   ;; Statistics.
+   (counters :initform (make-counters) :reader broker-counters)
+   (started-at :initform nil :accessor broker-started-at)
+   (sys-interval :initarg :sys-interval :reader broker-sys-interval)
+   (sys-published-at :initform 0 :accessor broker-sys-published-at))
   (:default-initargs
    :listeners '((:port 1883))
    :receive-maximum 65535
    :maximum-qos 2
    :retain-available t
-   :maximum-packet-size nil
+   :maximum-packet-size 1048576
    :topic-alias-maximum 64
    :server-keep-alive nil
    :maximum-session-expiry-interval nil
@@ -120,7 +162,16 @@
    :max-send-queue 10000
    :on-connect nil
    :on-disconnect nil
-   :on-publish nil))
+   :on-publish nil
+   :max-connections nil
+   :max-sessions nil
+   :max-subscriptions nil
+   :max-retained-messages nil
+   :max-topic-levels 128
+   :max-publish-rate nil
+   :max-pending-connections 1000
+   :write-timeout 30
+   :sys-interval nil))
 
 (defun make-broker (&rest initargs &key listeners receive-maximum maximum-qos
                                         retain-available maximum-packet-size
@@ -132,7 +183,10 @@
                                         max-queued-messages connect-timeout authenticate
                                         enhanced-authenticate authorize-publish
                                         authorize-subscribe max-send-queue on-connect
-                                        on-disconnect on-publish)
+                                        on-disconnect on-publish max-connections max-sessions
+                                        max-subscriptions max-retained-messages
+                                        max-topic-levels max-publish-rate
+                                        max-pending-connections write-timeout sys-interval)
   "Create a broker. START-BROKER opens its listeners.
 
 LISTENERS   List of listener plists: (:port P [:host H] [:tls TLS-OPTIONS]).
@@ -142,12 +196,37 @@ TOPIC-ALIAS-MAXIMUM, SERVER-KEEP-ALIVE, MAXIMUM-SESSION-EXPIRY-INTERVAL,
 WILDCARD-SUBSCRIPTION-AVAILABLE, SUBSCRIPTION-IDENTIFIERS-AVAILABLE,
 SHARED-SUBSCRIPTION-AVAILABLE, RESPONSE-INFORMATION
             Server capabilities reported in CONNACK and enforced.
+            MAXIMUM-PACKET-SIZE defaults to 1 MiB; NIL accepts the protocol's
+            maximum of 256 MiB.
 MAX-QUEUED-MESSAGES  Per-session limit on QoS 1/2 messages waiting for
             delivery; newer messages are dropped beyond it.
 MAX-SEND-QUEUE  Per-connection limit on packets waiting to be written. A QoS 0
             message for a subscriber whose queue is full is dropped, so a
             subscriber that stops reading cannot exhaust memory.
 CONNECT-TIMEOUT  Seconds a new connection has to complete TLS and CONNECT.
+SYS-INTERVAL  If set, every SYS-INTERVAL seconds BROKER-STATS is published as
+            retained messages on $SYS/broker/<name>.
+MAX-PENDING-CONNECTIONS  Accepted connections still in TLS or CONNECT (default
+            1000). Beyond it new connections are closed at once, so a flood of
+            connections that never send CONNECT cannot exhaust threads.
+WRITE-TIMEOUT  Seconds a send to a client may make no progress before the
+            connection is closed (default 30; NIL waits forever). A client
+            that stops reading would otherwise hold its connection open.
+
+Resource limits (NIL means unlimited). A client that would exceed one gets
+reason code 0x97 (Quota exceeded): in CONNACK, SUBACK, or PUBACK/PUBREC; a
+QoS 0 PUBLISH has no acknowledgement and is dropped.
+MAX-CONNECTIONS  Clients connected at once.
+MAX-SESSIONS  Sessions, connected or not; a new client identifier is refused
+            beyond it.
+MAX-SUBSCRIPTIONS  Subscriptions per session.
+MAX-RETAINED-MESSAGES  Retained messages; a PUBLISH that would retain on a new
+            topic beyond it is refused (a will's retained copy is not kept).
+MAX-TOPIC-LEVELS  Levels in a topic name or filter (default 128).
+MAX-PUBLISH-RATE  PUBLISH packets per second per connection, averaged over a
+            second; a client exceeding it is disconnected with 0x96 (Message
+            rate too high).
+BROKER-PUBLISH and BROKER-SUBSCRIBE are not limited.
 
 Hooks:
 AUTHENTICATE  (lambda (client-id username password)) -> T to accept, NIL to
@@ -172,7 +251,9 @@ they may call the broker API; errors they signal are logged."
                    subscription-identifiers-available shared-subscription-available
                    response-information max-queued-messages connect-timeout authenticate
                    enhanced-authenticate authorize-publish authorize-subscribe
-                   max-send-queue on-connect on-disconnect on-publish))
+                   max-send-queue on-connect on-disconnect on-publish max-connections
+                   max-sessions max-subscriptions max-retained-messages max-topic-levels
+                   max-publish-rate max-pending-connections write-timeout sys-interval))
   (apply #'make-instance 'broker initargs))
 
 (defmacro with-broker-lock ((broker) &body body)
@@ -201,7 +282,14 @@ they may call the broker API; errors they signal are logged."
    (peer-address :initform nil :accessor conn-peer-address)
    (peer-port :initform nil :accessor conn-peer-port)
    (peer-certificate :initform nil :accessor conn-peer-certificate)
-   (connected-at :initform nil :accessor conn-connected-at)))
+   (connected-at :initform nil :accessor conn-connected-at)
+   ;; Token bucket for MAX-PUBLISH-RATE: tokens left, and when last refilled.
+   (publish-tokens :initform nil :accessor conn-publish-tokens)
+   (publish-tokens-at :initform 0 :accessor conn-publish-tokens-at)
+   ;; Counted in the broker's PENDING-COUNT until CONNECT is accepted.
+   (pending :initform t :accessor conn-pending)
+   ;; When a requested close is forced if the writer has not finished it.
+   (close-deadline :initform nil :accessor conn-close-deadline)))
 
 (defvar *connection* nil
   "While a broker hook runs, the connection of the client concerned.")
@@ -225,6 +313,15 @@ they may call the broker API; errors they signal are logged."
     (handler-case (apply fn args)
       (error (e) (log-event :error "broker ~(~a~) hook: ~a" name e)))))
 
+(defun call-policy-hook (name fn &rest args)
+  "Call an authentication or authorization hook. An error it signals is logged
+and returned as :ERROR, which callers answer with 0x80 (Unspecified error)
+rather than dropping the connection unexplained."
+  (handler-case (apply fn args)
+    (error (e)
+      (log-event :error "broker ~(~a~) hook: ~a" name e)
+      :error)))
+
 (defmethod print-object ((c broker-connection) stream)
   (print-unreadable-object (c stream :type t :identity t)
     (format stream "~s ~(~a~)" (conn-client-id c) (conn-state c))))
@@ -239,12 +336,25 @@ they may call the broker API; errors they signal are logged."
 (defun conn-send (conn packet-or-octets)
   (mailbox-put (conn-outbox conn) packet-or-octets))
 
+(defparameter +close-grace+ 2
+  "Seconds a connection being closed has to flush its queue. Its writer may be
+blocked on a client that has stopped reading; housekeeping then shuts the
+connection down.")
+
 (defun conn-close (conn &optional reason-code)
   "Queue an optional DISCONNECT and then close the connection."
   (when reason-code
     (conn-send conn (make-instance 'disconnect-packet :reason-code reason-code)))
   (setf (conn-state conn) :closing)
+  (unless (conn-close-deadline conn)
+    (setf (conn-close-deadline conn) (+ (now) +close-grace+)))
   (conn-send conn :close))
+
+(defun release-pending (broker conn)
+  "CONN no longer counts as pending. Broker lock held."
+  (when (conn-pending conn)
+    (setf (conn-pending conn) nil)
+    (decf (broker-pending-count broker))))
 
 (defun writer-loop (conn)
   (let ((tr (conn-transport conn)))
@@ -252,7 +362,11 @@ they may call the broker API; errors they signal are logged."
       (let ((item (mailbox-get (conn-outbox conn))))
         (when (eq item :close) (return))
         (handler-case
-            (transport-send-octets tr (if (typep item 'packet) (encode-packet item) item))
+            (let ((octets (if (typep item 'packet) (encode-packet item) item)))
+              (transport-send-octets tr octets)
+              (let ((broker (conn-broker conn)))
+                (count-stat broker packets-sent)
+                (count-stat broker bytes-sent (length octets))))
           (error () (return)))))
     (transport-shutdown tr)))
 
@@ -297,8 +411,11 @@ maximum packet size, in which case it is discarded (3.1.2.11.4)."
         (progn
           (log-event :info "discarding ~d-byte message for ~a (limit ~d)"
                      (length octets) (conn-client-id conn) limit)
+          (count-stat (conn-broker conn) messages-dropped)
           nil)
-        (progn (conn-send conn octets) t))))
+        (progn (conn-send conn octets)
+               (count-stat (conn-broker conn) messages-sent)
+               t))))
 
 (defun session-allocate-packet-id (session)
   (let ((inflight (session-inflight session)))
@@ -337,15 +454,19 @@ maximum allows."
     (if (zerop qos)
         (when conn
           (if (>= (mailbox-count (conn-outbox conn)) (broker-max-send-queue broker))
-              (log-event :warn "send queue full for ~a; dropping QoS 0 message on ~s"
-                         (session-client-id session)
-                         (message-topic (stored-message-message stored)))
+              (progn
+                (log-event :warn "send queue full for ~a; dropping QoS 0 message on ~s"
+                           (session-client-id session)
+                           (message-topic (stored-message-message stored)))
+                (count-stat broker messages-dropped))
               (send-delivery conn d)))
         (progn
           (if (>= (fifo-count (session-pending session)) (broker-max-queued-messages broker))
-              (log-event :warn "queue full for ~a; dropping message on ~s"
-                         (session-client-id session)
-                         (message-topic (stored-message-message stored)))
+              (progn
+                (log-event :warn "queue full for ~a; dropping message on ~s"
+                           (session-client-id session)
+                           (message-topic (stored-message-message stored)))
+                (count-stat broker messages-dropped))
               (fifo-push (session-pending session) d))
           (pump-session session)))
     t))
@@ -410,11 +531,28 @@ and all subscription identifiers (3.3.4)."
          (ids (sort (remove nil (mapcar #'sub-entry-identifier entries)) #'<)))
     (session-enqueue broker session stored qos retain ids)))
 
+(defun retained-quota-exceeded-p (broker topic payload)
+  "True if retaining PAYLOAD on TOPIC would take the broker past
+MAX-RETAINED-MESSAGES. Replacing or deleting a retained message never does."
+  (let ((max (broker-max-retained-messages broker)))
+    (and max
+         (plusp (length payload))
+         (not (nth-value 1 (gethash topic (broker-retained broker))))
+         (>= (hash-table-count (broker-retained broker)) max))))
+
 (defun store-retained (broker stored)
-  (let ((msg (stored-message-message stored)))
-    (if (zerop (length (message-payload msg)))
-        (remhash (message-topic msg) (broker-retained broker))
-        (setf (gethash (message-topic msg) (broker-retained broker)) stored))))
+  "Retain STORED, or delete the retained message for an empty payload. A
+client's message (one with an origin) is not retained past
+MAX-RETAINED-MESSAGES; client PUBLISHes are refused before reaching here, so
+that leaves wills."
+  (let* ((msg (stored-message-message stored))
+         (topic (message-topic msg)))
+    (cond ((zerop (length (message-payload msg)))
+           (remhash topic (broker-retained broker)))
+          ((and (stored-message-origin stored)
+                (retained-quota-exceeded-p broker topic (message-payload msg)))
+           (log-event :warn "retained message limit reached; not retaining ~s" topic))
+          (t (setf (gethash topic (broker-retained broker)) stored)))))
 
 (defun publish-stored (broker stored)
   "Retain (if flagged) and route. Broker lock held."
@@ -471,6 +609,9 @@ and all subscription identifiers (3.3.4)."
 ;;; CONNECT
 
 (defun refuse (conn reason-code &optional reason-string)
+  (let ((broker (conn-broker conn)))
+    (count-stat broker connects-refused)
+    (when (= reason-code #x97) (count-stat broker quota-refusals)))
   (conn-send conn (make-instance 'connack-packet
                                  :reason-code reason-code
                                  :properties (when reason-string
@@ -484,12 +625,14 @@ response data for the CONNACK."
         (state nil))
     (unless fn (refuse conn #x8C))
     (loop
-      (multiple-value-bind (status out new-state) (funcall fn client-id method data state)
+      (multiple-value-bind (status out new-state)
+          (call-policy-hook :enhanced-authenticate fn client-id method data state)
         (setf state new-state)
         (case status
           (:success
            (setf (conn-auth-state conn) state)
            (return out))
+          (:error (refuse conn #x80))
           (:continue
            (conn-send conn (make-instance 'auth-packet
                                           :reason-code #x18
@@ -517,6 +660,30 @@ response data for the CONNACK."
       (values (make-stored-message msg :origin (connect-client-id p))
               (getf props :will-delay-interval 0)))))
 
+(defun too-many-levels-p (broker topic)
+  (let ((max (broker-max-topic-levels broker)))
+    (and max (> (topic-level-count topic) max))))
+
+(defun connected-count (broker)
+  "Connections that have completed CONNECT. Broker lock held."
+  (loop for c being the hash-keys of (broker-connections broker)
+        count (eq (conn-state c) :connected)))
+
+(defun check-publish-rate (conn)
+  "Disconnect with 0x96 (Message rate too high) a client publishing faster
+than MAX-PUBLISH-RATE. A token bucket holding one second's worth of PUBLISHes
+allows short bursts."
+  (let ((rate (broker-max-publish-rate (conn-broker conn))))
+    (when rate
+      (let* ((now (now))
+             (tokens (min rate (+ (or (conn-publish-tokens conn) rate)
+                                  (* rate (- now (conn-publish-tokens-at conn)))))))
+        (setf (conn-publish-tokens-at conn) now)
+        (when (< tokens 1)
+          (count-stat (conn-broker conn) quota-refusals)
+          (violation #x96 "more than ~d PUBLISH packets per second" rate))
+        (setf (conn-publish-tokens conn) (1- tokens))))))
+
 (defun accept-connect (conn p)
   (let* ((broker (conn-broker conn))
          (props (packet-properties p))
@@ -537,20 +704,25 @@ response data for the CONNACK."
                                             (getf props :authentication-data))))
         (let ((fn (broker-authenticate broker)))
           (when fn
-            (let ((r (funcall fn client-id (connect-username p) (connect-password p))))
-              (cond ((integerp r) (when (reason-code-error-p r) (refuse conn r)))
+            (let ((r (call-policy-hook :authenticate fn client-id (connect-username p)
+                                       (connect-password p))))
+              (cond ((eq r :error) (refuse conn #x80))
+                    ((integerp r) (when (reason-code-error-p r) (refuse conn r)))
                     ((not r) (refuse conn #x86)))))))
     ;; Will
     (when (connect-will-topic p)
       (unless (valid-topic-name-p (connect-will-topic p)) (refuse conn #x90))
+      (when (too-many-levels-p broker (connect-will-topic p)) (refuse conn #x97))
       (when (> (connect-will-qos p) (broker-maximum-qos broker)) (refuse conn #x9B))
       (when (and (connect-will-retain p) (not (broker-retain-available broker)))
         (refuse conn #x9A))
       (let ((authz (broker-authorize-publish broker)))
-        (when (and authz (not (funcall authz client-id (connect-username p)
-                                       (connect-will-topic p) (connect-will-qos p)
-                                       (connect-will-retain p))))
-          (refuse conn #x87))))
+        (when authz
+          (case (call-policy-hook :authorize-publish authz client-id (connect-username p)
+                                  (connect-will-topic p) (connect-will-qos p)
+                                  (connect-will-retain p))
+            (:error (refuse conn #x80))
+            ((nil) (refuse conn #x87))))))
     ;; Negotiated parameters
     (let* ((requested-expiry (getf props :session-expiry-interval 0))
            (max-expiry (broker-maximum-session-expiry-interval broker))
@@ -566,6 +738,18 @@ response data for the CONNACK."
           (let* ((existing (gethash client-id (broker-sessions broker)))
                  (session nil)
                  (present nil))
+            ;; Quotas. A takeover replaces a connection and keeps or replaces
+            ;; a session, so it adds to neither count.
+            (let ((max (broker-max-sessions broker)))
+              (when (and max (null existing)
+                         (>= (hash-table-count (broker-sessions broker)) max))
+                (log-event :warn "session limit ~d reached; refusing ~a" max client-id)
+                (refuse conn #x97)))
+            (let ((max (broker-max-connections broker)))
+              (when (and max (not (and existing (session-connection existing)))
+                         (>= (connected-count broker) max))
+                (log-event :warn "connection limit ~d reached; refusing ~a" max client-id)
+                (refuse conn #x97)))
             (when (and existing (session-connection existing))
               (let ((old (session-connection existing)))
                 (log-event :info "session ~a taken over" client-id)
@@ -590,6 +774,8 @@ response data for the CONNACK."
                   (conn-session conn) session
                   (conn-state conn) :connected
                   (conn-connected-at conn) (get-universal-time))
+            (release-pending broker conn)
+            (count-stat broker connects)
             (clrhash (conn-inbound-aliases conn))
             (conn-send conn
                        (make-instance
@@ -678,10 +864,17 @@ response data for the CONNACK."
                           (protocol-violation "unknown topic alias ~d" alias)))))
     (unless (valid-topic-name-p topic)
       (violation #x90 "invalid topic name ~s" topic))
+    (count-stat broker messages-received)
+    (check-publish-rate conn)
     (let* ((authz (broker-authorize-publish broker))
-           (allowed (or (null authz)
-                        (funcall authz (conn-client-id conn) (conn-username conn)
-                                 topic qos (packet-retain p))))
+           (too-deep (too-many-levels-p broker topic))
+           (decision (cond ((or too-deep (null authz)) t)
+                           (t (call-policy-hook :authorize-publish authz (conn-client-id conn)
+                                                (conn-username conn) topic qos
+                                                (packet-retain p)))))
+           (hook-failed (eq decision :error))
+           (allowed (and (not too-deep) (not hook-failed) decision))
+           (over-quota too-deep)
            (session (conn-session conn))
            (published nil))
       (with-broker-lock (broker)
@@ -693,6 +886,13 @@ response data for the CONNACK."
                    (>= (hash-table-count (session-inbound-qos2 session))
                        (broker-receive-maximum broker)))
           (violation #x93 "receive maximum exceeded"))
+        (when (and allowed (packet-retain p)
+                   (retained-quota-exceeded-p broker topic (packet-payload p)))
+          (setf allowed nil over-quota t))
+        (when over-quota
+          (count-stat broker quota-refusals)
+          (log-event :warn "client ~a: PUBLISH to ~s exceeds a quota; refused"
+                     (conn-client-id conn) topic))
         (let ((count 0))
           (when allowed
             (let* ((interval (getf props :message-expiry-interval))
@@ -704,7 +904,9 @@ response data for the CONNACK."
                                                 :origin (conn-client-id conn))))
               (setf count (publish-stored broker stored)
                     published msg)))
-          (let ((rc (cond ((not allowed) #x87)
+          (let ((rc (cond (over-quota #x97)
+                          (hook-failed #x80)
+                          ((not allowed) #x87)
                           ((zerop count) #x10)
                           (t 0))))
             (case qos
@@ -767,8 +969,9 @@ response data for the CONNACK."
     (let ((decisions
             (mapcar (lambda (s)
                       (if authz
-                          (funcall authz (conn-client-id conn) (conn-username conn)
-                                   (subscription-filter s) (subscription-qos s))
+                          (call-policy-hook :authorize-subscribe authz
+                                            (conn-client-id conn) (conn-username conn)
+                                            (subscription-filter s) (subscription-qos s))
                           t))
                     (packet-subscriptions p))))
       (with-broker-lock (broker)
@@ -784,11 +987,20 @@ response data for the CONNACK."
                                (cond
                                  ((eq share-name :invalid) #x8F)
                                  ((and (null share-name) (not (valid-topic-filter-p filter))) #x8F)
+                                 ((too-many-levels-p broker (or real-filter filter)) #x97)
+                                 ((let ((max (broker-max-subscriptions broker)))
+                                    (and max
+                                         (not (nth-value 1 (gethash filter (session-subscriptions
+                                                                            session))))
+                                         (>= (hash-table-count (session-subscriptions session))
+                                             max)))
+                                  #x97)
                                  ((and share-name (not (broker-shared-subscription-available broker)))
                                   #x9E)
                                  ((and (not (broker-wildcard-subscription-available broker))
                                        (filter-has-wildcard-p (or real-filter filter)))
                                   #xA2)
+                                 ((eq decision :error) #x80)
                                  ((null decision) #x87)
                                  (t (min (subscription-qos s) (broker-maximum-qos broker)
                                          (if (integerp decision) decision 2))))))
@@ -812,6 +1024,7 @@ response data for the CONNACK."
                                           (1 (not existed))
                                           (t nil)))
                                (push (cons real entry) retained-sends))))))))
+          (count-stat broker quota-refusals (count #x97 codes))
           (conn-send conn (make-instance 'suback-packet :id (packet-id p)
                                                         :reason-codes (nreverse codes)))
           ;; Retained messages for new subscriptions, after the SUBACK.
@@ -869,8 +1082,9 @@ response data for the CONNACK."
     (when (= (packet-reason-code p) #x19)
       (setf (conn-auth-state conn) nil))
     (multiple-value-bind (status out new-state)
-        (funcall fn (conn-client-id conn) method
-                 (getf (packet-properties p) :authentication-data) (conn-auth-state conn))
+        (call-policy-hook :enhanced-authenticate fn (conn-client-id conn) method
+                          (getf (packet-properties p) :authentication-data)
+                          (conn-auth-state conn))
       (setf (conn-auth-state conn) new-state)
       (flet ((auth (rc)
                (conn-send conn (make-instance 'auth-packet
@@ -882,12 +1096,23 @@ response data for the CONNACK."
         (case status
           (:success (auth #x00))
           (:continue (auth #x18))
+          (:error (violation #x80 "re-authentication hook failed"))
           (t (violation (if (integerp status) status #x87) "re-authentication failed")))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Connection threads
 
 (defun serve-connection (broker sock tls)
+  "Run a connection accepted while counted as pending (RESERVE-PENDING)."
+  (let ((cell (list nil)))
+    (unwind-protect (%serve-connection broker sock tls cell)
+      ;; Uncount it if it ended before its CONNECT was accepted.
+      (with-broker-lock (broker)
+        (if (car cell)
+            (release-pending broker (car cell))
+            (decf (broker-pending-count broker)))))))
+
+(defun %serve-connection (broker sock tls cell)
   (let* ((deadline (+ (now) (broker-connect-timeout broker)))
          (transport
            (handler-case
@@ -898,9 +1123,11 @@ response data for the CONNACK."
              (error (e)
                (log-event :info "TLS handshake failed: ~a" e)
                (ignore-errors (usocket:socket-close sock))
-               (return-from serve-connection))))
+               (return-from %serve-connection))))
          (conn (make-instance 'broker-connection :broker broker :transport transport
                                                  :connect-deadline deadline)))
+    (setf (car cell) conn)
+    (watch-writes transport (broker-write-timeout broker))
     (setf (conn-reader-thread conn) (bt:current-thread)
           (conn-peer-address conn) (ignore-errors
                                     (let ((addr (usocket:get-peer-address sock)))
@@ -912,7 +1139,7 @@ response data for the CONNACK."
     (with-broker-lock (broker)
       (unless (broker-running broker)
         (transport-close transport)
-        (return-from serve-connection))
+        (return-from %serve-connection))
       (setf (gethash conn (broker-connections broker)) t))
     (setf (conn-writer-thread conn)
           (spawn "mqtt5 broker writer" (lambda () (writer-loop conn))))
@@ -934,15 +1161,21 @@ response data for the CONNACK."
          (transport (conn-transport conn))
          (max (broker-maximum-packet-size broker)))
     (handler-case
-        (let ((first (transport-read-packet transport :maximum-packet-size max)))
-          (unless (typep first 'connect-packet)
-            (return-from connection-reader))
-          (setf (conn-last-activity conn) (now))
-          (accept-connect conn first)
-          (loop for p = (transport-read-packet transport :maximum-packet-size max)
-                while p
-                do (setf (conn-last-activity conn) (now))
-                   (broker-handle conn p)))
+        (flet ((next ()
+                 (multiple-value-bind (p size)
+                     (transport-read-packet transport :maximum-packet-size max)
+                   (when p
+                     (count-stat broker packets-received)
+                     (count-stat broker bytes-received size)
+                     (setf (conn-last-activity conn) (now)))
+                   p)))
+          (let ((first (next)))
+            (unless (typep first 'connect-packet)
+              (return-from connection-reader))
+            (accept-connect conn first)
+            (loop for p = (next)
+                  while p
+                  do (broker-handle conn p))))
       (end-connection () nil)
       (unsupported-protocol-version (e)
         (if (member (unsupported-protocol-level e) '(3 4))
@@ -952,6 +1185,7 @@ response data for the CONNACK."
             (conn-send conn (make-instance 'connack-packet :reason-code #x84))))
       (mqtt-protocol-violation (e)
         (log-event :info "client ~a: ~a" (conn-client-id conn) e)
+        (unless (= (error-reason-code e) #x96) (count-stat broker protocol-errors))
         (if (eq (conn-state conn) :connecting)
             (conn-send conn (make-instance 'connack-packet :reason-code (error-reason-code e)))
             (conn-send conn (make-instance 'disconnect-packet
@@ -962,15 +1196,38 @@ response data for the CONNACK."
 (defun make-octets-from-list (list)
   (coerce list 'octets))
 
+(defun reserve-pending (broker)
+  "Count a newly accepted connection as pending, unless MAX-PENDING-CONNECTIONS
+are already; then return NIL, logging at most once a second."
+  (with-broker-lock (broker)
+    (let ((max (broker-max-pending-connections broker)))
+      (if (and max (>= (broker-pending-count broker) max))
+          (let ((now (now)))
+            (when (> (- now (broker-pending-warned-at broker)) 1)
+              (setf (broker-pending-warned-at broker) now)
+              (log-event :warn "~d connections pending CONNECT; refusing new ones" max))
+            nil)
+          (progn (incf (broker-pending-count broker)) t)))))
+
 (defun accept-loop (broker listener tls)
   (loop while (broker-running broker)
         do (handler-case
                (when (usocket:wait-for-input listener :timeout 0.25 :ready-only t)
                  (let ((sock (usocket:socket-accept listener :element-type 'octet)))
                    (when sock
-                     (ignore-errors (setf (usocket:socket-option sock :tcp-nodelay) t))
-                     (spawn "mqtt5 broker connection"
-                            (lambda () (serve-connection broker sock tls))))))
+                     (count-stat broker connections-accepted)
+                     (if (reserve-pending broker)
+                         (progn
+                           (ignore-errors (setf (usocket:socket-option sock :tcp-nodelay) t))
+                           (handler-bind ((error (lambda (e)
+                                                   (declare (ignore e))
+                                                   (with-broker-lock (broker)
+                                                     (decf (broker-pending-count broker)))
+                                                   (ignore-errors (usocket:socket-close sock)))))
+                             (spawn "mqtt5 broker connection"
+                                    (lambda () (serve-connection broker sock tls)))))
+                         (progn (count-stat broker connections-rejected)
+                                (ignore-errors (usocket:socket-close sock)))))))
              (error (e)
                (when (broker-running broker)
                  (log-event :warn "accept failed: ~a" e)
@@ -985,12 +1242,17 @@ response data for the CONNACK."
                           (:connecting
                            (when (> now (conn-connect-deadline conn))
                              (transport-shutdown (conn-transport conn))))
+                          (:closing
+                           (let ((deadline (conn-close-deadline conn)))
+                             (when (and deadline (> now deadline))
+                               (transport-shutdown (conn-transport conn)))))
                           (:connected
                            (let ((ka (conn-keep-alive conn)))
                              (when (and (plusp ka)
                                         (> (- now (conn-last-activity conn)) (* 1.5 ka)))
                                (log-event :info "client ~a keep alive timeout"
                                           (conn-client-id conn))
+                               (count-stat broker keep-alive-timeouts)
                                (conn-close conn #x8D))))))
                (dolist (session (loop for s being the hash-values of (broker-sessions broker)
                                       collect s))
@@ -999,8 +1261,22 @@ response data for the CONNACK."
                  (when (and (null (session-connection session))
                             (session-expires-at session)
                             (>= now (session-expires-at session)))
-                   (end-session broker session))))
+                   (end-session broker session)))
+               (let ((interval (broker-sys-interval broker)))
+                 (when (and interval (>= (- now (broker-sys-published-at broker)) interval))
+                   (setf (broker-sys-published-at broker) now)
+                   (publish-sys broker))))
              (bt:condition-wait (broker-cv broker) (broker-lock broker) :timeout 0.25))))
+
+(defun publish-sys (broker)
+  "Publish BROKER-STATS as retained messages on $SYS/broker/<name>. Broker
+lock held."
+  (loop for (key value) on (broker-stats broker) by #'cddr
+        do (publish-stored
+            broker
+            (make-stored-message
+             (make-message :topic (format nil "$SYS/broker/~(~a~)" key)
+                           :payload (princ-to-string value) :retain t)))))
 
 ;;; ------------------------------------------------------------------
 ;;; Public interface
@@ -1010,7 +1286,8 @@ response data for the CONNACK."
   (with-broker-lock (broker)
     (when (broker-running broker)
       (error 'mqtt-error :message "broker is already running"))
-    (setf (broker-running broker) t))
+    (setf (broker-running broker) t
+          (broker-started-at broker) (now)))
   (handler-bind ((error (lambda (e)
                           (declare (ignore e))
                           (ignore-errors (stop-broker broker)))))
@@ -1149,6 +1426,47 @@ by topic. Broker lock held."
              (broker-retained broker))
     (dolist (topic expired) (remhash topic (broker-retained broker)))
     (sort live #'string< :key (lambda (s) (message-topic (stored-message-message s))))))
+
+(defun broker-stats (broker)
+  "A plist of the broker's current state and its counts since it started:
+:UPTIME (seconds), :CLIENTS, :PENDING-CONNECTIONS, :SESSIONS, :SUBSCRIPTIONS,
+:RETAINED-MESSAGES, :QUEUED-MESSAGES (QoS 1/2 waiting to be sent),
+:INFLIGHT-MESSAGES (sent, awaiting acknowledgement), then the counters
+:CONNECTIONS-ACCEPTED, :CONNECTIONS-REJECTED (over MAX-PENDING-CONNECTIONS),
+:CONNECTS, :CONNECTS-REFUSED, :PACKETS-RECEIVED, :PACKETS-SENT,
+:BYTES-RECEIVED, :BYTES-SENT, :MESSAGES-RECEIVED, :MESSAGES-SENT,
+:MESSAGES-DROPPED, :QUOTA-REFUSALS, :PROTOCOL-ERRORS, :KEEP-ALIVE-TIMEOUTS."
+  (let ((c (broker-counters broker)))
+    (with-broker-lock (broker)
+      (let ((subscriptions 0) (queued 0) (inflight 0))
+        (loop for s being the hash-values of (broker-sessions broker)
+              do (incf subscriptions (hash-table-count (session-subscriptions s)))
+                 (incf queued (fifo-count (session-pending s)))
+                 (incf inflight (hash-table-count (session-inflight s))))
+        (list :uptime (if (broker-started-at broker)
+                          (floor (- (now) (broker-started-at broker)))
+                          0)
+              :clients (connected-count broker)
+              :pending-connections (broker-pending-count broker)
+              :sessions (hash-table-count (broker-sessions broker))
+              :subscriptions subscriptions
+              :retained-messages (hash-table-count (broker-retained broker))
+              :queued-messages queued
+              :inflight-messages inflight
+              :connections-accepted (counters-connections-accepted c)
+              :connections-rejected (counters-connections-rejected c)
+              :connects (counters-connects c)
+              :connects-refused (counters-connects-refused c)
+              :packets-received (counters-packets-received c)
+              :packets-sent (counters-packets-sent c)
+              :bytes-received (counters-bytes-received c)
+              :bytes-sent (counters-bytes-sent c)
+              :messages-received (counters-messages-received c)
+              :messages-sent (counters-messages-sent c)
+              :messages-dropped (counters-messages-dropped c)
+              :quota-refusals (counters-quota-refusals c)
+              :protocol-errors (counters-protocol-errors c)
+              :keep-alive-timeouts (counters-keep-alive-timeouts c))))))
 
 (defun broker-clients (broker)
   "The connections of the clients currently connected, oldest first. Read

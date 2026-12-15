@@ -330,7 +330,8 @@ return the four fixed-header flag bits."))
 
 (defun read-packet (stream &key maximum-packet-size)
   "Read and decode one packet from binary STREAM. Returns NIL on a clean end of
-file at a packet boundary. Signals CONNECTION-LOST on EOF within a packet and
+file at a packet boundary. The second value is the packet's size in bytes.
+Signals CONNECTION-LOST on EOF within a packet and
 MQTT-PROTOCOL-VIOLATION (reason 0x95) if the packet would exceed
 MAXIMUM-PACKET-SIZE."
   (let ((b1 (read-byte stream nil nil)))
@@ -358,7 +359,8 @@ MAXIMUM-PACKET-SIZE."
                    (when (= pos got)
                      (error 'connection-lost :message "end of stream inside packet"))
                    (setf got pos)))
-        (decode-packet (ash b1 -4) (logand b1 #x0F) body)))))
+        (values (decode-packet (ash b1 -4) (logand b1 #x0F) body)
+                (+ 1 (varint-size len) len))))))
 
 (defun write-packet (packet stream)
   (write-sequence (encode-packet packet) stream)

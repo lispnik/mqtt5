@@ -57,72 +57,93 @@ filters and :INVALID for a malformed shared subscription."
                   :invalid))
             :invalid)))))
 
+;;; Matching and the trie are iterative: a topic may have tens of thousands
+;;; of levels (one per byte of a 65535-byte name), too many to recurse over.
+
+(defun topic-level-count (topic)
+  "The number of levels in a topic name or filter."
+  (1+ (count #\/ topic)))
+
+(defun dollar-level-p (level)
+  (and (plusp (length level)) (char= (char level 0) #\$)))
+
 (defun topic-matches-p (filter topic)
   "True if topic name TOPIC matches topic filter FILTER. Wildcards in the
 first level do not match topics beginning with '$' (4.7.2)."
-  (labels ((walk (fs ts first)
-             (cond
-               ((null fs) (null ts))
-               ((string= (car fs) "#")
-                (not (and first ts (dollar-p (car ts)))))
-               ((null ts) nil)
-               ((string= (car fs) "+")
-                (and (not (and first (dollar-p (car ts))))
-                     (walk (cdr fs) (cdr ts) nil)))
-               (t (and (string= (car fs) (car ts))
-                       (walk (cdr fs) (cdr ts) nil)))))
-           (dollar-p (level)
-             (and (plusp (length level)) (char= (char level 0) #\$))))
-    (walk (split-topic filter) (split-topic topic) t)))
+  (loop for fs = (split-topic filter) then (cdr fs)
+        for ts = (split-topic topic) then (cdr ts)
+        for first = t then nil
+        do (cond
+             ((null fs) (return (null ts)))
+             ((string= (car fs) "#")
+              (return (not (and first ts (dollar-level-p (car ts))))))
+             ((null ts) (return nil))
+             ((string= (car fs) "+")
+              (when (and first (dollar-level-p (car ts))) (return nil)))
+             ((string/= (car fs) (car ts)) (return nil)))))
 
 ;;; ------------------------------------------------------------------
 ;;; Subscription trie. Each node maps a level string to a child node; "+" and
 ;;; "#" are ordinary keys. Nodes hold ordinary subscribers (client-id ->
-;;; value) and shared subscribers (share-name -> (client-id -> value)).
+;;; value) and shared subscribers (share-name -> (client-id -> value)). The
+;;; tables are made when first needed, so the inner nodes of a long filter
+;;; cost one table each rather than three.
 
 (defstruct (tnode (:constructor make-tnode))
-  (children (make-hash-table :test 'equal))
-  (subscribers (make-hash-table :test 'equal))
-  (shared (make-hash-table :test 'equal)))
+  (children nil)
+  (subscribers nil)
+  (shared nil))
+
+(defun table-empty-p (table)
+  (or (null table) (zerop (hash-table-count table))))
 
 (defun tnode-empty-p (node)
-  (and (zerop (hash-table-count (tnode-children node)))
-       (zerop (hash-table-count (tnode-subscribers node)))
-       (zerop (hash-table-count (tnode-shared node)))))
+  (and (table-empty-p (tnode-children node))
+       (table-empty-p (tnode-subscribers node))
+       (table-empty-p (tnode-shared node))))
+
+(defmacro ensure-table (place)
+  `(or ,place (setf ,place (make-hash-table :test 'equal))))
+
+(defun tnode-child (node level)
+  (let ((children (tnode-children node)))
+    (and children (gethash level children))))
 
 (defun trie-node (root filter &key create)
   (let ((node root))
     (dolist (level (split-topic filter) node)
-      (let ((child (gethash level (tnode-children node))))
+      (let ((child (tnode-child node level)))
         (unless child
           (if create
-              (setf child (setf (gethash level (tnode-children node)) (make-tnode)))
+              (setf child (setf (gethash level (ensure-table (tnode-children node)))
+                                (make-tnode)))
               (return nil)))
         (setf node child)))))
 
 (defun trie-insert (root filter client-id value &key share-name)
   (let ((node (trie-node root filter :create t)))
     (if share-name
-        (let ((group (or (gethash share-name (tnode-shared node))
+        (let ((group (or (gethash share-name (ensure-table (tnode-shared node)))
                          (setf (gethash share-name (tnode-shared node))
                                (make-hash-table :test 'equal)))))
           (setf (gethash client-id group) value))
-        (setf (gethash client-id (tnode-subscribers node)) value))))
+        (setf (gethash client-id (ensure-table (tnode-subscribers node))) value))))
 
 (defun trie-remove (root filter client-id &key share-name)
   "Remove a subscription; returns T if one existed. Prunes empty nodes."
   (let ((path (list root)) (node root) (levels (split-topic filter)) (found nil))
     (dolist (level levels)
-      (setf node (gethash level (tnode-children node)))
+      (setf node (tnode-child node level))
       (unless node (return-from trie-remove nil))
       (push node path))
     (if share-name
-        (let ((group (gethash share-name (tnode-shared node))))
+        (let ((group (and (tnode-shared node) (gethash share-name (tnode-shared node)))))
           (when group
             (setf found (remhash client-id group))
             (when (zerop (hash-table-count group))
               (remhash share-name (tnode-shared node)))))
-        (setf found (remhash client-id (tnode-subscribers node))))
+        (setf found (and (tnode-subscribers node)
+                         (remhash client-id (tnode-subscribers node)))))
     ;; prune
     (loop for (child parent) on path
           for level in (reverse levels)
@@ -136,26 +157,28 @@ first level do not match topics beginning with '$' (4.7.2)."
   "Return two values: a list of (client-id . value) for ordinary subscribers
 and a list of (share-key . group-hash-table) for shared groups, where share-key
 is a cons (share-name . node) unique to the group's filter."
-  (let ((plain '()) (shared '()))
-    (labels ((collect (node)
+  (let ((plain '()) (shared '())
+        ;; Pending (node levels first) states. Each trie node is reached by
+        ;; one path only, so this visits each node at most once.
+        (pending (list (list root (split-topic topic) t))))
+    (flet ((collect (node)
+             (when (tnode-subscribers node)
                (maphash (lambda (cid v) (push (cons cid v) plain))
-                        (tnode-subscribers node))
+                        (tnode-subscribers node)))
+             (when (tnode-shared node)
                (maphash (lambda (name group)
                           (push (cons (cons name node) group) shared))
-                        (tnode-shared node)))
-             (walk (node levels first)
-               (let ((hash-child (gethash "#" (tnode-children node)))
-                     (dollar (and first levels (plusp (length (car levels)))
-                                  (char= (char (car levels) 0) #\$))))
-                 (when (and hash-child (not dollar))
-                   (collect hash-child))
-                 (if (null levels)
-                     (collect node)
-                     (progn
-                       (let ((exact (gethash (car levels) (tnode-children node))))
-                         (when exact (walk exact (cdr levels) nil)))
-                       (unless dollar
-                         (let ((plus (gethash "+" (tnode-children node))))
-                           (when plus (walk plus (cdr levels) nil)))))))))
-      (walk root (split-topic topic) t))
+                        (tnode-shared node)))))
+      (loop while pending
+            do (destructuring-bind (node levels first) (pop pending)
+                 (let ((hash-child (tnode-child node "#"))
+                       (dollar (and first levels (dollar-level-p (car levels)))))
+                   (when (and hash-child (not dollar))
+                     (collect hash-child))
+                   (if (null levels)
+                       (collect node)
+                       (let ((exact (tnode-child node (car levels)))
+                             (plus (and (not dollar) (tnode-child node "+"))))
+                         (when plus (push (list plus (cdr levels) nil) pending))
+                         (when exact (push (list exact (cdr levels) nil) pending))))))))
     (values plain shared)))
