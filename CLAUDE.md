@@ -15,7 +15,7 @@ ocicl install usocket bordeaux-threads cl+ssl pure-tls fiveam
 # Whole suite; exits non-zero on failure
 make test
 
-# One suite: codec, topics, broker, client, tls, interop (all children of the root suite mqtt5)
+# One suite: codec, topics, broker, client, tls, interop, websocket (all children of the root suite mqtt5)
 sbcl --non-interactive --eval '(asdf:load-system "mqtt5/tests")' \
      --eval '(uiop:quit (if (fiveam:run! (quote mqtt5/tests::codec)) 0 1))'
 
@@ -40,7 +40,7 @@ There is no separate lint or build step; loading the system compiles it. Treat n
 
 The examples exercise the public API, so a public API change should keep `make examples` running.
 
-The TLS tests need `openssl` on the PATH (they generate a throwaway PKI in the temp directory), and the interop tests need `mosquitto`, `mosquitto_pub` and `mosquitto_sub`. When a tool is missing those tests are skipped, not failed, so a green run does not mean they ran. On macOS, `brew install mosquitto` provides all three (the `mosquitto` binary lands in `/opt/homebrew/sbin`).
+The TLS tests need `openssl` on the PATH (they generate a throwaway PKI in the temp directory), and the interop tests need `mosquitto`, `mosquitto_pub` and `mosquitto_sub` (version 2.1 or later for the WebSocket ones, which use `--ws`; CI installs it from the mosquitto PPA). When a tool is missing those tests are skipped, not failed, so a green run does not mean they ran. On macOS, `brew install mosquitto` provides all three (the `mosquitto` binary lands in `/opt/homebrew/sbin`).
 
 ## Architecture
 
@@ -51,6 +51,7 @@ Layers, bottom up:
 - **`buffer` / `utf8` / `properties` / `packets` / `codec`**: the wire format. Packets are CLOS objects with generic accessors (`packet-id` works on any packet that has one). Properties are a keyword plist; only `:user-properties` (list of `(name . value)` conses) and `:subscription-identifiers` (list of integers) hold lists. Decoding errors signal `mqtt-protocol-violation` subclasses carrying the MQTT reason code, which the broker and client turn into CONNACK/DISCONNECT codes.
 - **`topics`**: topic validation and matching, shared-subscription parsing, and the subscription trie the broker uses. Code that walks topic levels must be iterative: a 65535-byte topic can have 32768 levels, and recursing once per level overflows a thread's stack and kills the broker.
 - **`transport`**: a byte transport over plain TCP or a TLS backend. Client and broker both sit on top of it.
+- **`websocket`**: MQTT over WebSocket. After the opening handshake, `websocket-upgrade` replaces the transport's stream with a `websocket-stream` (a Gray stream) over the TCP or TLS stream, so the IO mode is unchanged; `transport-base-stream` keeps the stream underneath (the TLS backends need it for peer certificates). Its `listen` is true only when data-frame payload is waiting, and the reader answers pings itself under the stream's write lock (taken after the transport's send lock). SHA-1 and base64 are implemented here to keep the core free of dependencies.
 - **`client`** and **`broker`**: independent of each other; both are built on the codec and transport only.
 
 ### Transport and TLS backends

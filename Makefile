@@ -1,13 +1,17 @@
 SBCL ?= sbcl
+# The suite runs many brokers, large payloads and concurrent TLS handshakes
+# (pure-tls signs with Lisp bignums, which conses heavily). SBCL's default
+# 1 GB heap left too little room for the copying collector on CI.
+TEST_HEAP ?= 4096
 
 .PHONY: test examples fuzz
 
 test:
-	$(SBCL) --non-interactive \
+	$(SBCL) --dynamic-space-size $(TEST_HEAP) --non-interactive \
 	  --eval '(asdf:load-system "mqtt5/tests")' \
 	  --eval '(uiop:quit (if (uiop:symbol-call :mqtt5/tests :run-tests) 0 1))'
 
-EXAMPLES = pubsub subscriptions sessions request-response broker tls
+EXAMPLES = pubsub subscriptions sessions request-response broker tls websocket
 
 examples:
 	@for e in $(EXAMPLES); do \

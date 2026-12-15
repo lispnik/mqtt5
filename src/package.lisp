@@ -35,6 +35,7 @@
    #:error-message
    #:connection-refused
    #:connection-lost
+   #:websocket-handshake-failed
    #:disconnected-by-server
    #:not-connected
    #:mqtt-timeout

@@ -1,0 +1,253 @@
+;;;; websocket-tests.lisp
+;;;;
+;;;; SPDX-License-Identifier: MIT
+;;;;
+;;;; Copyright (C) 2026 Matthew Kennedy <burnsidemk@gmail.com>
+;;;;
+;;;; MQTT over WebSocket (MQTT v5 section 6, RFC 6455): the handshake and
+;;;; framing, our client and broker over ws and wss, and mosquitto interop.
+
+(in-package #:mqtt5/tests)
+
+(def-suite websocket :in mqtt5 :description "MQTT over WebSocket")
+(in-suite websocket)
+
+(defun ascii (string) (map '(simple-array (unsigned-byte 8) (*)) #'char-code string))
+
+(defun sha1-hex (string)
+  (string-downcase (remove #\Space (hex (sha1 (ascii string))))))
+
+(test sha1-and-base64
+  (is (equal "da39a3ee5e6b4b0d3255bfef95601890afd80709" (sha1-hex "")))
+  (is (equal "a9993e364706816aba3e25717850c26c9cd0d89d" (sha1-hex "abc")))
+  (is (equal "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+             (sha1-hex "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))
+      "two blocks")
+  (is (equal '("" "Zg==" "Zm8=" "Zm9v" "Zm9vYg==" "Zm9vYmE=" "Zm9vYmFy")
+             (mapcar (lambda (s) (base64-encode (ascii s)))
+                     '("" "f" "fo" "foo" "foob" "fooba" "foobar"))))
+  ;; RFC 6455 section 1.3.
+  (is (equal "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" (websocket-accept-key "dGhlIHNhbXBsZSBub25jZQ=="))))
+
+;;; Raw WebSocket access, for frames and handshakes our client never sends.
+
+(defun ws-raw-handshake (stream &key (path "/mqtt") (protocol "mqtt") (version "13")
+                                  (key "dGhlIHNhbXBsZSBub25jZQ=="))
+  "Send an opening handshake; return the response's status line and headers."
+  (let ((text (with-output-to-string (s)
+                (format s "GET ~a HTTP/1.1~c~cHost: localhost~c~c" path
+                        #\Return #\Linefeed #\Return #\Linefeed)
+                (format s "Upgrade: websocket~c~cConnection: Upgrade~c~c"
+                        #\Return #\Linefeed #\Return #\Linefeed)
+                (when key (format s "Sec-WebSocket-Key: ~a~c~c" key #\Return #\Linefeed))
+                (format s "Sec-WebSocket-Version: ~a~c~c" version #\Return #\Linefeed)
+                (when protocol
+                  (format s "Sec-WebSocket-Protocol: ~a~c~c" protocol #\Return #\Linefeed))
+                (format s "~c~c" #\Return #\Linefeed))))
+    (raw-send stream (ascii text))
+    (read-http-head stream)))
+
+(defun ws-raw-frame (stream opcode payload &key (mask t) (fin t))
+  "Send one frame, masked as a client's must be unless MASK is NIL."
+  (let* ((payload (if (stringp payload) (ascii payload) payload))
+         (n (length payload))
+         (key (octets 1 2 3 4))
+         (head (append (list (logior (if fin #x80 0) opcode))
+                       (cond ((< n 126) (list (logior (if mask #x80 0) n)))
+                             (t (list (logior (if mask #x80 0) 126) (ash n -8) (logand n 255))))
+                       (when mask (coerce key 'list)))))
+    (raw-send stream (coerce head '(simple-array (unsigned-byte 8) (*))))
+    (raw-send stream (if mask
+                         (map '(simple-array (unsigned-byte 8) (*))
+                              (lambda (b i) (logxor b (aref key (mod i 4))))
+                              payload (loop for i below n collect i))
+                         payload))))
+
+(defun ws-raw-read-frame (stream)
+  "Read one unmasked frame from the server: opcode and payload, or :CLOSED."
+  (handler-case
+      (let* ((b0 (read-byte stream)) (b1 (read-byte stream))
+             (n (logand b1 #x7F)))
+        (setf n (case n
+                  (126 (logior (ash (read-byte stream) 8) (read-byte stream)))
+                  (127 (loop repeat 8 for v = (read-byte stream)
+                             then (logior (ash v 8) (read-byte stream)) finally (return v)))
+                  (t n)))
+        (values (logand b0 #x0F) (raw-read-octets stream n)))
+    (error () :closed)))
+
+(defun ws-read-packet (stream)
+  "Read one data frame and decode the MQTT packet it holds."
+  (multiple-value-bind (opcode payload) (ws-raw-read-frame stream)
+    (if (eql opcode 2) (decode-packet-octets payload) opcode)))
+
+(defmacro with-ws-broker ((&rest args) &body body)
+  "WITH-TEST-BROKER with a WebSocket listener at /mqtt."
+  (let ((b (gensym "BROKER")))
+    `(with-broker (,b :listeners '((:host "127.0.0.1" :port 0 :websocket "/mqtt")) ,@args)
+       (let ((*port* (broker-listener-port ,b))
+             (*broker* ,b))
+         ,@body))))
+
+(test websocket-handshake-refusals
+  (with-ws-broker ()
+    (flet ((status (&rest args)
+             (with-raw-connection (s)
+               (subseq (apply #'ws-raw-handshake s args) 0 12))))
+      (is (equal "HTTP/1.1 101" (status)))
+      (is (equal "HTTP/1.1 101" (status :protocol nil)) "no subprotocol offered")
+      (is (equal "HTTP/1.1 404" (status :path "/other")))
+      (is (equal "HTTP/1.1 400" (status :key nil)))
+      (is (equal "HTTP/1.1 400" (status :protocol "mqttv3.1")))
+      (is (equal "HTTP/1.1 426" (status :version "8"))))
+    (with-raw-connection (s)
+      (multiple-value-bind (status headers) (ws-raw-handshake s)
+        (declare (ignore status))
+        (is (equal "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+                   (cdr (assoc "sec-websocket-accept" headers :test #'string=))))
+        (is (equal "mqtt" (cdr (assoc "sec-websocket-protocol" headers :test #'string=))))))))
+
+(test websocket-handshake-timeout
+  (with-ws-broker (:connect-timeout 1)
+    (with-raw-connection (s)
+      (raw-send s (ascii "GET /mqtt HTTP/1.1"))   ; and nothing more
+      (is (member (raw-read s) '(nil :closed)))
+      (is (wait-until (lambda () (zerop (broker-pending-count *broker*))))))))
+
+(test websocket-framing
+  (with-ws-broker ()
+    (with-raw-connection (s)
+      (ws-raw-handshake s)
+      ;; A packet split across frames, then two packets in one frame
+      ;; (MQTT-6.0.0-2), with a ping in between.
+      (let ((connect (encode-packet (make-instance 'connect-packet :client-id "raw"))))
+        (ws-raw-frame s 2 (subseq connect 0 5) :fin nil)
+        (ws-raw-frame s 9 "are you there")
+        (ws-raw-frame s 0 (subseq connect 5)))
+      (multiple-value-bind (opcode payload) (ws-raw-read-frame s)
+        (is (eql 10 opcode) "pong")
+        (is (equal "are you there" (map 'string #'code-char payload))))
+      (is (typep (ws-read-packet s) 'connack-packet))
+      (ws-raw-frame s 2 (concatenate '(simple-array (unsigned-byte 8) (*))
+                                     (encode-packet (make-instance 'pingreq-packet))
+                                     (encode-packet (make-instance 'pingreq-packet))))
+      (is (typep (ws-read-packet s) 'pingresp-packet))
+      (is (typep (ws-read-packet s) 'pingresp-packet))
+      ;; A close frame is echoed and ends the connection.
+      (ws-raw-frame s 8 (octets 3 232))
+      (multiple-value-bind (opcode payload) (ws-raw-read-frame s)
+        (is (eql 8 opcode))
+        (is (equalp (octets 3 232) payload)))
+      (is (eq :closed (ws-raw-read-frame s))))))
+
+(test websocket-bad-frames-close
+  (with-ws-broker ()
+    ;; MQTT in a text frame (MQTT-6.0.0-1).
+    (with-raw-connection (s)
+      (ws-raw-handshake s)
+      (ws-raw-frame s 1 (encode-packet (make-instance 'connect-packet :client-id "t")))
+      (is (eq :closed (ws-raw-read-frame s))))
+    ;; An unmasked client frame (RFC 6455 5.1).
+    (with-raw-connection (s)
+      (ws-raw-handshake s)
+      (ws-raw-frame s 2 (encode-packet (make-instance 'connect-packet :client-id "u")) :mask nil)
+      (is (eq :closed (ws-raw-read-frame s))))
+    (is (wait-until (lambda () (zerop (broker-pending-count *broker*)))))))
+
+(test websocket-short-reads
+  ;; Frames arriving a few bytes at a time, as over TLS.
+  (let* ((packets (list (make-instance 'publish-packet :topic "a/b" :qos 1 :id 7
+                                                       :payload (make-array 5000 :initial-element 9
+                                                                                 :element-type '(unsigned-byte 8)))
+                        (make-instance 'pingreq-packet)))
+         (wire (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t
+                                        :fill-pointer 0)))
+                 (dolist (p packets)
+                   (let ((octets (encode-packet p)))
+                     ;; Split each packet over two masked frames.
+                     (loop with half = (floor (length octets) 2)
+                           for (start end fin) in (list (list 0 half nil)
+                                                        (list half (length octets) t))
+                           for opcode in '(2 0)
+                           do (let ((n (- end start)) (key '(9 8 7 6)))
+                                (vector-push-extend (logior (if fin #x80 0) opcode) out)
+                                (if (< n 126)
+                                    (vector-push-extend (logior #x80 n) out)
+                                    (progn (vector-push-extend (logior #x80 126) out)
+                                           (vector-push-extend (ash n -8) out)
+                                           (vector-push-extend (logand n 255) out)))
+                                (dolist (k key) (vector-push-extend k out))
+                                (loop for i from start below end
+                                      for j from 0
+                                      do (vector-push-extend
+                                          (logxor (aref octets i) (nth (mod j 4) key))
+                                          out))))))
+                 (coerce out '(simple-array (unsigned-byte 8) (*)))))
+         (ws (make-instance 'websocket-stream :inner (make-short-read-stream wire 7)
+                                              :role :server)))
+    (let ((p (read-packet ws)))
+      (is (typep p 'publish-packet))
+      (is (= 5000 (length (packet-payload p))))
+      (is (= 7 (packet-id p))))
+    (is (typep (read-packet ws) 'pingreq-packet))
+    (is (null (read-packet ws)))))
+
+(defun ws-roundtrip (port &key tls (path t) (host "127.0.0.1"))
+  (let ((c (make-client :host host :port port :websocket path :tls tls
+                        :connect-timeout 10 :client-id "ws-client")))
+    (connect c)
+    (unwind-protect
+         (progn
+           (subscribe c "ws/#" :qos 2)
+           (dolist (q '(0 1 2)) (publish c "ws/q" (format nil "q~d" q) :qos q))
+           (publish c "ws/big" (make-array 300000 :element-type '(unsigned-byte 8)
+                                                  :initial-element 7)
+                    :qos 1)
+           (let ((ms (receive-all c)))
+             (list (payloads (butlast ms))
+                   (length (message-payload (car (last ms)))))))
+      (disconnect c))))
+
+(test websocket-client-and-broker
+  (with-ws-broker ()
+    (is (equal '(("q0" "q1" "q2") 300000) (ws-roundtrip *port*)))
+    (signals websocket-handshake-failed (ws-roundtrip *port* :path "/elsewhere"))))
+
+(test websocket-over-tls
+  (if (not (ensure-pki))
+      (skip "openssl is not available")
+      (dolist (server '(:cl+ssl :pure-tls))
+        (with-broker (b :listeners (list (list :host "127.0.0.1" :port 0 :websocket t
+                                               :tls (server-tls server))))
+          (dolist (client '(:cl+ssl :pure-tls))
+            (clear-tls-session-cache)
+            (is (equal '(("q0" "q1" "q2") 300000)
+                       (ws-roundtrip (broker-listener-port b) :host "localhost"
+                                                              :tls (client-tls client :cert nil)))
+                "wss: ~a client, ~a broker" client server))))))
+
+(defun mosquitto-websocket-p ()
+  "True if mosquitto and its clients speak WebSocket (mosquitto 2.1 or later)."
+  (and (mosquitto-available-p)
+       (search "--ws" (uiop:run-program '("mosquitto_sub" "--help")
+                                        :output :string :error-output :output
+                                        :ignore-error-status t))))
+
+(test client-against-mosquitto-websocket
+  (if (not (mosquitto-websocket-p))
+      (skip "mosquitto 2.1 or later is not installed")
+      (with-mosquitto (port :websocket t)
+        (is (equal '(("q0" "q1" "q2") 300000) (ws-roundtrip port))))))
+
+(test mosquitto-tools-against-broker-websocket
+  (if (not (mosquitto-websocket-p))
+      (skip "mosquitto 2.1 or later is not installed")
+      (with-ws-broker ()
+        (let* ((port (princ-to-string *port*))
+               (proc (run-mosquitto-sub (list "--ws" "-h" "127.0.0.1" "-p" port "-t" "ws/#"
+                                              "-q" "2" "-C" "1" "-W" "10"))))
+          (is (wait-until (lambda () (plusp (broker-session-count *broker*)))))
+          (sleep 0.2)
+          (uiop:run-program (list "mosquitto_pub" "-V" "5" "--ws" "-h" "127.0.0.1" "-p" port
+                                  "-t" "ws/x" "-q" "1" "-m" "over websocket"))
+          (is (equal '("over websocket") (process-output-lines proc)))))))

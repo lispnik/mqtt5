@@ -36,6 +36,7 @@
    (host :initarg :host :initform "localhost" :reader client-host)
    (port :initarg :port :initform nil :reader client-port)
    (tls :initarg :tls :initform nil :reader client-tls)
+   (websocket :initarg :websocket :initform nil :reader client-websocket)
    (client-id :initarg :client-id :initform "" :accessor client-client-id)
    (clean-start :initarg :clean-start :initform t :reader client-clean-start)
    (keep-alive :initarg :keep-alive :initform 60 :reader client-keep-alive)
@@ -136,11 +137,14 @@
                                         auth-handler on-message on-connect on-disconnect
                                         auto-reconnect reconnect-delay max-reconnect-delay
                                         resubscribe connect-timeout operation-timeout
-                                        max-queued-messages write-timeout)
+                                        max-queued-messages write-timeout websocket)
   "Create an MQTT v5 client. Nothing happens on the network until CONNECT.
 
-HOST, PORT        Broker address. PORT defaults to 1883, or 8883 with TLS.
+HOST, PORT        Broker address. PORT defaults to 1883, or 8883 with TLS; with
+                  WEBSOCKET, 80, or 443 with TLS.
 TLS               NIL, T, a TLS-OPTIONS, or a plist of MAKE-TLS-OPTIONS arguments.
+WEBSOCKET         Connect over WebSocket (MQTT section 6): T for the path
+                  \"/mqtt\", or a path string. With TLS, this is wss.
 CLIENT-ID         String; empty asks the server to assign one.
 CLEAN-START       Discard any existing session at the server (default T).
 KEEP-ALIVE        Seconds; 0 disables keep alive.
@@ -187,11 +191,18 @@ WRITE-TIMEOUT     Seconds a send may make no progress before the connection is
                    authentication-method authentication-data auth-handler on-message
                    on-connect on-disconnect auto-reconnect reconnect-delay
                    max-reconnect-delay resubscribe connect-timeout operation-timeout
-                   max-queued-messages write-timeout))
+                   max-queued-messages write-timeout websocket))
   (apply #'make-instance 'client initargs))
 
 (defun client-effective-port (client)
-  (or (client-port client) (if (client-tls client) 8883 1883)))
+  (or (client-port client)
+      (if (client-websocket client)
+          (if (client-tls client) 443 80)
+          (if (client-tls client) 8883 1883))))
+
+(defun client-websocket-path (client)
+  (let ((ws (client-websocket client)))
+    (if (stringp ws) ws (and ws "/mqtt"))))
 
 (defun connectedp (client)
   (eq (client-state client) :connected))
@@ -410,7 +421,8 @@ the lock held."
   (let* ((transport (watch-writes (open-transport (client-host client)
                                                  (client-effective-port client)
                                                  :tls (client-tls client)
-                                                 :connect-timeout (client-connect-timeout client))
+                                                 :connect-timeout (client-connect-timeout client)
+                                                 :websocket (client-websocket-path client))
                                  (client-write-timeout client)))
          (clean-start (if reconnect nil (client-clean-start client)))
          (connack nil)
@@ -544,7 +556,9 @@ before it stops.")
   "The (host . port) a Server Reference names. Without a port, that server's
 default port."
   (multiple-value-bind (host port) (parse-server-reference reference)
-    (cons host (or port (if (client-tls client) 8883 1883)))))
+    (cons host (or port (if (client-websocket client)
+                            (if (client-tls client) 443 80)
+                            (if (client-tls client) 8883 1883))))))
 
 (defun redirect-server (client condition tried)
   "The (host . port) CONDITION's Server Reference names, if CLIENT should
