@@ -579,3 +579,22 @@
         (is (equal '(0) (subscribe c "z" :timeout 10)))
         (is (connectedp c))
         (is (equal '("queued") (payloads (receive-all w))))))))
+
+(test write-timeout-detects-stalled-server
+  ;; A server that stops reading blocks the client's sends, and with them the
+  ;; client lock and keep alive; the write timeout turns it into a lost
+  ;; connection.
+  (let ((reason nil))
+    (with-fake-server (port s)
+        (progn (fake-accept s) (sleep 15))
+      (let ((c (make-client :host "127.0.0.1" :port port :keep-alive 0 :write-timeout 1
+                            :on-disconnect (lambda (c e) (declare (ignore c)) (setf reason e))))
+            (payload (make-array 65536 :element-type '(unsigned-byte 8))))
+        (connect c)
+        (let ((start (get-internal-real-time)))
+          (signals connection-lost (loop repeat 10000 do (publish c "t" payload)))
+          (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 8)))
+        (is (wait-until (lambda () (and reason (not (connectedp c))))))
+        (is (typep reason 'connection-lost))
+        (is (search "no write progress" (princ-to-string reason)))
+        (disconnect c)))))

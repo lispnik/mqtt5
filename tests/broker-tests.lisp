@@ -668,3 +668,194 @@
           (publish p "barrier" "x" :qos 1)
           (is (<= max 5) "send queue grew to ~d" max)
           (is (connectedp p)))))))
+
+;;; Resource limits
+
+(defun deep-topic (levels)
+  (format nil "~{~a~^/~}" (loop repeat levels collect "a")))
+
+(defun publish-code (client topic payload &rest args)
+  "The reason code of a QoS 1 PUBLISH, success or failure."
+  (handler-case (apply #'publish client topic payload :qos 1 args)
+    (operation-failed (e) (condition-reason-code e))))
+
+(defun connect-code (client)
+  "NIL if CLIENT connects, else the CONNACK reason code."
+  (handler-case (progn (connect client) nil)
+    (connection-refused (e) (condition-reason-code e))))
+
+(test deep-topics-do-not-crash
+  ;; Matching once recursed per level and exhausted the stack.
+  (with-test-broker (:max-topic-levels nil)
+    (let ((topic (deep-topic 30000)))
+      (with-test-client (c :client-id "deep")
+        (is (equal '(0) (subscribe c topic)))
+        (is (eql 0 (publish c topic "x" :qos 1)))
+        (is (equal '("x") (payloads (receive-all c))))))))
+
+(test max-topic-levels
+  (with-test-broker (:max-topic-levels 4)
+    (with-test-client (c :client-id "c")
+      (is (equal '(0 #x97 #x97) (subscribe c (list "a/b/c/d" "a/b/c/d/e" "$share/g/a/b/c/d/e"))))
+      (is (eql #x97 (publish-code c "a/b/c/d/e" "x")))
+      (publish c "a/b/c/d/e" "dropped")
+      (is (eql 0 (publish-code c "a/b/c/d" "kept")))
+      (is (equal '("kept") (payloads (receive-all c))))
+      (is (eql #x97 (connect-code (test-client :client-id "w"
+                                               :will '(:topic "w/1/2/3/4" :payload "x"))))))))
+
+(test max-connections
+  (with-test-broker (:max-connections 2)
+    (with-test-client (a :client-id "a")
+      (with-test-client (b :client-id "b")
+        (is (eql #x97 (connect-code (test-client :client-id "c"))))
+        ;; Taking over a connection does not add one.
+        (let ((a2 (test-client :client-id "a")))
+          (is (null (connect-code a2)))
+          (disconnect a2)))
+      ;; The takeover closed A's first connection; B and A2 have left.
+      (is (wait-until (lambda () (null (broker-clients *broker*)))))
+      (let ((c (test-client :client-id "c")))
+        (is (null (connect-code c)))
+        (disconnect c)))))
+
+(test max-sessions
+  (with-test-broker (:max-sessions 2)
+    (let ((a (test-client :client-id "a" :session-expiry-interval 300)))
+      (connect a)
+      (disconnect a)
+      (with-test-client (b :client-id "b")
+        (is (eql #x97 (connect-code (test-client :client-id "c"))))
+        ;; An existing session can always be resumed.
+        (is (null (connect-code a)))
+        (disconnect a)
+        (broker-delete-session *broker* "a")
+        (let ((c (test-client :client-id "c")))
+          (is (null (connect-code c)))
+          (disconnect c))))))
+
+(test max-subscriptions
+  (with-test-broker (:max-subscriptions 2)
+    (with-test-client (c :client-id "c")
+      (is (equal '(0 0 #x97) (subscribe c (list "a" "b" "c"))))
+      (is (equal '(1) (subscribe c "a" :qos 1)) "replacing a subscription is allowed")
+      (unsubscribe c "b")
+      (is (equal '(0) (subscribe c "c"))))))
+
+(test max-retained-messages
+  (with-test-broker (:max-retained-messages 2)
+    (with-test-client (s :client-id "s")
+      (subscribe s "r/#")
+      (with-test-client (c :client-id "c")
+        (is (eql 0 (publish-code c "r/1" "1" :retain t)))
+        (is (eql 0 (publish-code c "r/2" "2" :retain t)))
+        (is (eql #x97 (publish-code c "r/3" "3" :retain t)))
+        (is (eql 0 (publish-code c "r/3" "3")) "not retained, so not limited")
+        (is (eql 0 (publish-code c "r/1" "1b" :retain t)) "replacing is allowed")
+        (publish c "r/2" "" :retain t :qos 1)
+        (is (eql 0 (publish-code c "r/3" "3b" :retain t)))
+        (is (equal '("1" "2" "3" "1b" "" "3b") (payloads (receive-all s))))
+        ;; A will is still published when its retained copy cannot be kept.
+        (let ((w (test-client :client-id "w"
+                              :will '(:topic "r/4" :payload "will" :retain t))))
+          (connect w)
+          (kill-connection w)
+          (is (equal '("will") (payloads (receive-all s :timeout 2))))
+          (ignore-errors (disconnect w)))
+        (is (equal '("r/1" "r/3") (mapcar #'message-topic (broker-retained-messages *broker*))))
+        (broker-publish *broker* "r/5" "admin" :retain t)
+        (is (= 3 (broker-retained-count *broker*)) "BROKER-PUBLISH is not limited")))))
+
+(test max-publish-rate
+  (with-test-broker (:max-publish-rate 20)
+    (let ((reason nil))
+      (with-test-client (slow :client-id "slow")
+        (dotimes (i 10)
+          (publish slow "t" "x")
+          (sleep 0.1))
+        (is (eql #x10 (publish-code slow "t" "x")))
+        (is (connectedp slow)))
+      (let ((fast (test-client :client-id "fast"
+                               :on-disconnect (lambda (c e) (declare (ignore c)) (setf reason e)))))
+        (connect fast)
+        (ignore-errors (dotimes (i 200) (publish fast "t" "x")))
+        (is (wait-until (lambda () reason)))
+        (is (typep reason 'disconnected-by-server))
+        (is (eql #x96 (condition-reason-code reason)))
+        (ignore-errors (disconnect fast))))))
+
+;;; Stalled peers, connection floods and failing hooks
+
+(defun big-payload ()
+  (make-array 65536 :element-type '(unsigned-byte 8) :initial-element 1))
+
+(defmacro with-stalled-subscriber ((stream client-id &key (keep-alive 0)) &body body)
+  "A raw subscriber to \"big\" that never reads, while a publisher fills its
+socket buffers."
+  `(with-raw-connection (,stream)
+     (raw-connect ,stream :client-id ,client-id :keep-alive ,keep-alive)
+     (raw-send ,stream (make-instance 'subscribe-packet :id 1
+                                      :subscriptions (list (make-subscription "big"))))
+     (raw-read ,stream)
+     (with-test-client (p :client-id "publisher")
+       (dotimes (i 300) (publish p "big" (big-payload)))
+       ,@body)))
+
+(test keep-alive-closes-stalled-subscriber
+  ;; Its writer is blocked, so the DISCONNECT queued at the keep-alive
+  ;; timeout cannot go out; the connection is closed anyway (MQTT-3.1.2-22).
+  (with-test-broker ()
+    (with-stalled-subscriber (s "stalled" :keep-alive 1)
+      (is (broker-conn-for *broker* "stalled"))
+      (is (wait-until (lambda () (null (broker-conn-for *broker* "stalled"))) :timeout 8)))))
+
+(test write-timeout-closes-non-reading-client
+  ;; It keeps pinging, so keep alive never fires, but it never reads.
+  (with-test-broker (:write-timeout 1)
+    (with-stalled-subscriber (s "deaf" :keep-alive 2)
+      (is (wait-until (lambda ()
+                        (or (null (broker-conn-for *broker* "deaf"))
+                            (progn (ignore-errors
+                                    (raw-send s (make-instance 'pingreq-packet)))
+                                   nil)))
+                      :timeout 8 :interval 0.5)))))
+
+(test max-pending-connections
+  (with-test-broker (:max-pending-connections 3)
+    (let ((socks (loop repeat 3
+                       collect (usocket:socket-connect "127.0.0.1" *port*
+                                                       :element-type '(unsigned-byte 8)))))
+      (unwind-protect
+           (progn
+             (is (wait-until (lambda () (= 3 (broker-pending-count *broker*)))))
+             ;; Beyond the limit, connections are closed at once.
+             (with-raw-connection (s)
+               (is (member (raw-read s) '(nil :closed))))
+             (signals connection-lost
+               (connect (test-client :client-id "late" :connect-timeout 5))))
+        (mapc #'usocket:socket-close socks))
+      (is (wait-until (lambda () (zerop (broker-pending-count *broker*)))))
+      (with-test-client (c :client-id "c")
+        (is (connectedp c))
+        (is (zerop (broker-pending-count *broker*)))))))
+
+(test failing-hooks-answer-unspecified-error
+  (flet ((boom (&rest args) (declare (ignore args)) (error "hook bug")))
+    (with-test-broker (:authenticate (lambda (id user pass)
+                                       (declare (ignore user pass))
+                                       (if (equal id "bad") (error "hook bug") t))
+                       :authorize-publish (lambda (id user topic qos retain)
+                                            (declare (ignore id user qos retain))
+                                            (if (equal topic "bad") (error "hook bug") t))
+                       :authorize-subscribe (lambda (id user filter qos)
+                                              (declare (ignore id user qos))
+                                              (if (equal filter "bad") (error "hook bug") t)))
+      (is (eql #x80 (connect-code (test-client :client-id "bad"))))
+      (is (eql #x80 (connect-code (test-client :client-id "w"
+                                               :will '(:topic "bad" :payload "x")))))
+      (with-test-client (c :client-id "c")
+        (is (eql #x80 (publish-code c "bad" "x")))
+        (is (equal '(#x80 0) (subscribe c '("bad" "good"))))
+        (is (connectedp c) "a failing hook does not cost the client its connection")))
+    (with-test-broker (:enhanced-authenticate #'boom)
+      (is (eql #x80 (connect-code (test-client :client-id "e" :authentication-method "M")))))))

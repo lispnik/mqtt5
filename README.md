@@ -95,6 +95,15 @@ version or authentication method, will problems) ends reconnection: waiting
 operations fail and `:on-disconnect` is called with the `connection-refused`
 condition.
 
+A server that stops reading would otherwise block the client's sends, and
+with them its keep alive, until TCP gives up, which can take many minutes, or
+forever if the server is alive. If a send makes no progress for
+`:write-timeout` seconds (default 30, `nil` to wait forever), the connection
+is treated as lost: the send signals `connection-lost` and auto-reconnect
+takes over. `:on-disconnect` receives a `connection-lost` naming the cause
+when the client closed the connection itself (no PINGRESP, or the write
+timeout).
+
 Request/response (4.10):
 
 ```lisp
@@ -188,6 +197,11 @@ octets), so authentication can rely on the certificate:
                                     :test #'string=))))
 ```
 
+An error signalled by `authenticate`, `enhanced-authenticate`,
+`authorize-publish` or `authorize-subscribe` is logged and answered with `#x80`
+(Unspecified error): the CONNACK refuses the connection, or the PUBACK or
+SUBACK entry refuses that one request, and the client stays connected.
+
 Notification hooks run after the event, outside the broker lock, so they may
 call the broker API. Errors they signal are logged.
 
@@ -228,6 +242,48 @@ Each connection's outbound queue holds at most `:max-send-queue` packets
 dropped, so a subscriber that stops reading cannot exhaust the broker's
 memory. QoS 1/2 delivery is already bounded by the client's receive maximum
 and `:max-queued-messages`.
+
+Resource limits stop one client from exhausting the broker. All but
+`:max-topic-levels` are unlimited by default, so set them on a broker that
+untrusted clients can reach:
+
+```lisp
+(mqtt5:make-broker :max-connections 1000      ; clients connected at once
+                   :max-sessions 5000         ; sessions, connected or not
+                   :max-subscriptions 100     ; per session
+                   :max-retained-messages 10000
+                   :max-topic-levels 128      ; the default
+                   :max-publish-rate 100)     ; PUBLISH packets per second per connection
+```
+
+A client that would exceed a quota gets reason code `#x97` (Quota exceeded),
+in the CONNACK, the SUBACK entry, or the PUBACK/PUBREC. A QoS 0 PUBLISH has no
+acknowledgement, so it is dropped. Each refusal is logged. Some cases are
+always allowed:
+
+- taking over a connected client's connection;
+- resuming an existing session;
+- replacing an existing subscription or retained message;
+- deleting a retained message.
+
+A client publishing faster than `:max-publish-rate` is disconnected with
+`#x96` (Message rate too high); bursts of up to one second's worth are
+allowed. A will whose retained copy would exceed `:max-retained-messages` is
+still published, but not retained. `broker-publish` and `broker-subscribe` are
+not limited.
+
+Two more protections are on by default:
+
+- `:max-pending-connections` (default 1000) caps connections still in their
+  TLS handshake or waiting to send CONNECT. Beyond it, new connections are
+  closed at once, so a flood of connections that never send CONNECT cannot
+  exhaust threads. `:connect-timeout` (default 10 seconds) bounds how long one
+  may stay pending.
+- `:write-timeout` (default 30 seconds) closes the connection of a client
+  whose sends make no progress, as when it has stopped reading but keeps
+  pinging. A connection the broker is closing, for a keep-alive timeout or a
+  takeover for example, is forced shut after 2 seconds if its queue cannot be
+  flushed.
 
 Supported:
 
@@ -307,7 +363,7 @@ How each backend is driven:
 
 ## Tests
 
-`make test` runs 668 checks:
+`make test` runs 731 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.

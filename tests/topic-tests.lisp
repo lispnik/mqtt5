@@ -75,3 +75,16 @@
       (trie-remove root "a/#" "c4")
       (trie-remove root "a/b" "c5" :share-name "g")
       (is (tnode-empty-p root) "trie prunes empty nodes"))))
+
+(test deep-topic-matching
+  ;; Matching is iterative; a 65535-byte topic name can have 32768 levels.
+  (let ((topic (format nil "~{~a~^/~}" (loop repeat 32768 collect "a")))
+        (root (make-tnode)))
+    (is-true (topic-matches-p topic topic))
+    (is-true (topic-matches-p (concatenate 'string (subseq topic 0 (- (length topic) 1)) "+") topic))
+    (is-false (topic-matches-p topic (concatenate 'string topic "/b")))
+    (trie-insert root topic "c" 1)
+    (trie-insert root "a/+/#" "d" 2)
+    (is (equal '("c" "d") (sort (mapcar #'car (trie-match root topic)) #'string<)))
+    (is-true (trie-remove root topic "c"))
+    (is (equal '("d") (mapcar #'car (trie-match root topic))))))

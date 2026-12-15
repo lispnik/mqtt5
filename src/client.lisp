@@ -73,6 +73,7 @@
                       :reader client-operation-timeout)
    (max-queued-messages :initarg :max-queued-messages :initform 10000
                         :reader client-max-queued-messages)
+   (write-timeout :initarg :write-timeout :initform 30 :reader client-write-timeout)
    ;; Runtime state
    (lock :initform (bt:make-recursive-lock "mqtt5 client") :reader client-lock)
    (cv :initform (bt:make-condition-variable) :reader client-cv)
@@ -133,7 +134,7 @@
                                         auth-handler on-message on-connect on-disconnect
                                         auto-reconnect reconnect-delay max-reconnect-delay
                                         resubscribe connect-timeout operation-timeout
-                                        max-queued-messages)
+                                        max-queued-messages write-timeout)
   "Create an MQTT v5 client. Nothing happens on the network until CONNECT.
 
 HOST, PORT        Broker address. PORT defaults to 1883, or 8883 with TLS.
@@ -172,7 +173,11 @@ RESUBSCRIBE       After reconnecting without a session, re-send subscriptions.
 CONNECT-TIMEOUT, OPERATION-TIMEOUT  Seconds.
 MAX-QUEUED-MESSAGES  Limit on QoS 0 messages waiting for RECEIVE-MESSAGE, and
                   on QoS 0 publishes waiting for a reconnection; beyond it
-                  they are dropped. (QoS 1 and 2 are bounded by flow control.)"
+                  they are dropped. (QoS 1 and 2 are bounded by flow control.)
+WRITE-TIMEOUT     Seconds a send may make no progress before the connection is
+                  treated as lost (default 30; NIL waits forever). A server
+                  that stops reading would otherwise block the client, keep
+                  alive included, until TCP gives up."
   (declare (ignore host port tls client-id clean-start keep-alive session-expiry-interval
                    username password will user-properties receive-maximum
                    maximum-packet-size topic-alias-maximum auto-topic-alias
@@ -180,7 +185,7 @@ MAX-QUEUED-MESSAGES  Limit on QoS 0 messages waiting for RECEIVE-MESSAGE, and
                    authentication-method authentication-data auth-handler on-message
                    on-connect on-disconnect auto-reconnect reconnect-delay
                    max-reconnect-delay resubscribe connect-timeout operation-timeout
-                   max-queued-messages))
+                   max-queued-messages write-timeout))
   (apply #'make-instance 'client initargs))
 
 (defun client-effective-port (client)
@@ -400,9 +405,11 @@ the lock held."
           (t (protocol-violation "expected CONNACK, got ~a" (packet-kind packet))))))))
 
 (defun %connect (client &key reconnect)
-  (let* ((transport (open-transport (client-host client) (client-effective-port client)
-                                    :tls (client-tls client)
-                                    :connect-timeout (client-connect-timeout client)))
+  (let* ((transport (watch-writes (open-transport (client-host client)
+                                                 (client-effective-port client)
+                                                 :tls (client-tls client)
+                                                 :connect-timeout (client-connect-timeout client))
+                                 (client-write-timeout client)))
          (clean-start (if reconnect nil (client-clean-start client)))
          (connack nil)
          (ok nil))
@@ -415,7 +422,10 @@ the lock held."
                       (%send client (make-instance 'disconnect-packet
                                                    :reason-code (error-reason-code e))
                              :transport transport))
-                     (error e))))
+                     (error e))
+                   ;; A reset or similar while waiting for CONNACK.
+                   ((or stream-error usocket:socket-error) (e)
+                     (error 'connection-lost :message (princ-to-string e)))))
            (when (reason-code-error-p (packet-reason-code connack))
              (error 'connection-refused :reason-code (packet-reason-code connack)
                                         :properties (packet-properties connack)))
@@ -727,7 +737,9 @@ CONDITION and report it to ON-DISCONNECT."
         (cond
           ((and sent-at (> (- now sent-at) ka))
            (log-event :warn "client ~a: no PINGRESP within ~ds" (client-client-id client) ka)
-           (transport-shutdown (client-transport client))
+           (transport-shutdown (client-transport client)
+                               (make-condition 'connection-lost
+                                               :message (format nil "no PINGRESP within ~ds" ka)))
            (return))
           ((and (not sent-at) (>= (- now (client-last-send client)) ka))
            (handler-case
@@ -755,7 +767,9 @@ CONDITION and report it to ON-DISCONNECT."
                 :transport transport)))
       (error (e)
         (setf reason e)))
-    (connection-ended client transport gen reason)))
+    ;; A transport we shut down ourselves (keep alive, write timeout) ends
+    ;; the read quietly; report why.
+    (connection-ended client transport gen (or reason (transport-shut-reason transport)))))
 
 (defgeneric handle-packet (client packet gen))
 
