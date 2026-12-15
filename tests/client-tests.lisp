@@ -598,3 +598,65 @@
         (is (typep reason 'connection-lost))
         (is (search "no write progress" (princ-to-string reason)))
         (disconnect c)))))
+
+;;; Per-subscription handlers
+
+(defmacro with-collector ((name) &body body)
+  "Bind NAME to a handler that collects payloads into (NAME-PAYLOADS)."
+  (let ((items (gensym)) (lock (gensym)))
+    `(let ((,items '()) (,lock (bt:make-lock)))
+       (flet ((,name (client message)
+                (declare (ignore client))
+                (bt:with-lock-held (,lock)
+                  (push (message-payload-string message) ,items)))
+              (,(intern (format nil "~a-PAYLOADS" name)) ()
+                (bt:with-lock-held (,lock) (reverse ,items))))
+         ,@body))))
+
+(test subscription-handlers
+  (with-test-broker ()
+    (with-collector (a)
+      (with-collector (b)
+        (with-test-client (c :client-id "c")
+          (broker-publish *broker* "a/x/retained" "r" :retain t) ; only a/# matches
+          (subscribe c "a/#" :qos 1 :handler #'a)
+          (subscribe c "a/+" :handler #'b)
+          (subscribe c "c")
+          (publish c "a/1" "one" :qos 1)
+          (publish c "a/x/y" "deep" :qos 1)
+          (publish c "c" "plain" :qos 1)
+          (is (equal '("plain") (payloads (receive-all c))))
+          (is (wait-until (lambda () (= 3 (length (a-payloads))))))
+          (is (equal '("r" "one" "deep") (a-payloads)))
+          (is (equal '("one") (b-payloads)) "overlapping filters each get the message")
+          ;; UNSUBSCRIBE removes the handler; subscribing again without one
+          ;; sends the messages to RECEIVE-MESSAGE.
+          (unsubscribe c "a/#")
+          (subscribe c "a/#")
+          (publish c "a/x/z" "after" :qos 1)
+          (is (equal '("r" "after") (payloads (receive-all c))) "with the retained message")
+          (is (= 3 (length (a-payloads)))))))))
+
+(test subscription-handler-refused-filter
+  (with-test-broker (:authorize-subscribe (lambda (id user filter qos)
+                                            (declare (ignore id user qos))
+                                            (not (equal filter "denied"))))
+    (with-test-client (c :client-id "c")
+      (is (equal '(#x87 0) (subscribe c '("denied" "ok") :handler (lambda (c m) c m))))
+      (is (equal '("ok") (loop for k being the hash-keys of (mqtt5::client-handlers c)
+                               collect k))))))
+
+(test subscription-handler-shared-and-reconnect
+  (with-test-broker ()
+    (with-collector (h)
+      (with-test-client (c :client-id "c" :auto-reconnect t :reconnect-delay 0.2)
+        (subscribe c "$share/g/s/#" :handler #'h)
+        (broker-publish *broker* "s/1" "first")
+        (is (wait-until (lambda () (equal '("first") (h-payloads)))))
+        (kill-connection c)
+        (is (wait-until (lambda () (not (connectedp c)))))
+        (is (wait-until (lambda () (connectedp c))))
+        (is (wait-until (lambda () (= 1 (broker-session-count *broker*)))))
+        (sleep 0.3)                     ; the re-sent SUBSCRIBE
+        (broker-publish *broker* "s/2" "second")
+        (is (wait-until (lambda () (equal '("first" "second") (h-payloads)))))))))

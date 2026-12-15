@@ -859,3 +859,64 @@ socket buffers."
         (is (connectedp c) "a failing hook does not cost the client its connection")))
     (with-test-broker (:enhanced-authenticate #'boom)
       (is (eql #x80 (connect-code (test-client :client-id "e" :authentication-method "M")))))))
+
+;;; Statistics
+
+(defun stat (key) (getf (broker-stats *broker*) key))
+
+(test broker-stats-counts
+  (with-test-broker (:authenticate (lambda (id user pass)
+                                     (declare (ignore user pass))
+                                     (not (equal id "refused")))
+                     :max-subscriptions 2)
+    (is (eql 0 (stat :clients)))
+    (is (eql #x86 (connect-code (test-client :client-id "refused"))))
+    (with-test-client (c :client-id "c" :maximum-packet-size 200)
+      (is (equal '(1 1 #x97) (subscribe c '("t" "big" "third") :qos 1)))
+      (dotimes (i 3) (publish c "t" "hello" :qos 1))
+      (is (= 3 (length (receive-all c))))
+      (broker-publish *broker* "big" (make-string 500 :initial-element #\x))
+      (broker-publish *broker* "kept" "x" :retain t)
+      (is (wait-until (lambda () (eql 3 (stat :messages-sent)))))
+      (let ((s (broker-stats *broker*)))
+        (is (eql 1 (getf s :clients)))
+        (is (eql 0 (getf s :pending-connections)))
+        (is (eql 1 (getf s :sessions)))
+        (is (eql 2 (getf s :subscriptions)))
+        (is (eql 1 (getf s :retained-messages)))
+        (is (eql 2 (getf s :connections-accepted)))
+        (is (eql 1 (getf s :connects)))
+        (is (eql 1 (getf s :connects-refused)))
+        (is (eql 3 (getf s :messages-received)))
+        (is (eql 1 (getf s :messages-dropped)) "too big for the client's maximum packet size")
+        (is (eql 1 (getf s :quota-refusals)))
+        (is (eql 0 (getf s :protocol-errors)))
+        ;; CONNECT x2, SUBSCRIBE, 3 PUBLISH, 3 PUBACK.
+        (is (eql 9 (getf s :packets-received)))
+        (is (< 100 (getf s :bytes-received) 400))
+        (is (plusp (getf s :bytes-sent)))
+        (is (<= 0 (getf s :uptime)))))))
+
+(test sys-topics
+  (with-test-broker (:sys-interval 1)
+    (with-test-client (c :client-id "monitor")
+      (subscribe c "#")
+      (subscribe c "$SYS/broker/clients")
+      ;; $SYS is republished every second, so collect for a fixed time.
+      (let ((ms (loop with deadline = (+ (get-internal-real-time)
+                                         (* 2.5 internal-time-units-per-second))
+                      for m = (receive-message c :timeout 0.2)
+                      when m collect m
+                      until (> (get-internal-real-time) deadline))))
+        (is (every (lambda (m) (equal "$SYS/broker/clients" (message-topic m))) ms)
+            "# does not match $SYS topics (4.7.2)")
+        (is (member "1" (payloads ms) :test #'equal)))
+      (is (find "$SYS/broker/bytes-sent" (broker-retained-messages *broker* "$SYS/#")
+                :key #'message-topic :test #'equal)))))
+
+(test default-maximum-packet-size
+  (with-test-broker ()
+    (with-test-client (c :client-id "c")
+      (is (eql 1048576 (client-server-property c :maximum-packet-size)))
+      (signals packet-too-large
+        (publish c "t" (make-array 1100000 :element-type '(unsigned-byte 8)))))))

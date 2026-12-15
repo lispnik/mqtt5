@@ -272,7 +272,8 @@ buffer, where a TLS library reading the descriptor directly never sees them."
   (usocket:wait-for-input socket :timeout timeout :ready-only t))
 
 (defun transport-read-packet (transport &key maximum-packet-size)
-  "Read the next packet. Returns NIL at end of stream or after shutdown."
+  "Read the next packet, and its size in bytes. Returns NIL at end of stream or
+after shutdown."
   (let ((stream (transport-stream transport)))
     (ecase (transport-io-mode transport)
       (:full-duplex
@@ -285,9 +286,10 @@ buffer, where a TLS library reading the descriptor directly never sees them."
            (let ((packet
                    (bt:with-lock-held ((transport-send-lock transport))
                      (when (listen stream)
-                       (list (read-packet stream :maximum-packet-size maximum-packet-size))))))
+                       (multiple-value-list
+                        (read-packet stream :maximum-packet-size maximum-packet-size))))))
              (when packet
-               (return (car packet))))
+               (return (values-list packet))))
            (if (socket-wait-readable (transport-socket transport) 0.5)
                ;; Readable but no application data yet (a partial TLS record
                ;; or a post-handshake message). Avoid spinning.

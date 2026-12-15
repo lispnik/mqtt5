@@ -103,6 +103,8 @@
    (inbound-aliases :initform (make-hash-table) :reader client-inbound-aliases)
    (outbound-aliases :initform (make-hash-table :test 'equal) :reader client-outbound-aliases)
    (subscriptions :initform (make-hash-table :test 'equal) :reader client-subscriptions)
+   ;; SUBSCRIBE :HANDLERs: full filter -> (filter-to-match . function).
+   (handlers :initform (make-hash-table :test 'equal) :reader client-handlers)
    (last-send :initform 0 :accessor client-last-send)
    (ping-sent-at :initform nil :accessor client-ping-sent-at)
    (delivery-mailbox :initform (make-mailbox) :reader client-delivery-mailbox)
@@ -936,14 +938,26 @@ CONDITION and report it to ON-DISCONNECT."
     (let ((item (mailbox-get (client-delivery-mailbox client))))
       (when (eq item :stop) (return))
       (destructuring-bind (message ack id gen) item
-        (if (client-on-message client)
-            (progn
-              (when message
-                (handler-case (funcall (client-on-message client) client message)
-                  (error (e) (log-event :error "on-message handler: ~a" e))))
-              (when ack
-                (send-ack client gen ack id)))
-            (queue-for-receive client item))))))
+        (let ((handlers (and message (matching-handlers client (message-topic message)))))
+          (cond
+            (handlers
+             (dolist (fn handlers)
+               (handler-case (funcall fn client message)
+                 (error (e) (log-event :error "subscription handler: ~a" e))))
+             (when ack (send-ack client gen ack id)))
+            ((client-on-message client)
+             (when message
+               (handler-case (funcall (client-on-message client) client message)
+                 (error (e) (log-event :error "on-message handler: ~a" e))))
+             (when ack
+               (send-ack client gen ack id)))
+            (t (queue-for-receive client item))))))))
+
+(defun matching-handlers (client topic)
+  "The SUBSCRIBE handlers whose filters match TOPIC."
+  (with-client-lock (client)
+    (loop for (filter . fn) being the hash-values of (client-handlers client)
+          when (topic-matches-p filter topic) collect fn)))
 
 (defun queue-for-receive (client item)
   "Queue ITEM for RECEIVE-MESSAGE, which acknowledges it. An item with no
@@ -1157,30 +1171,68 @@ Client lock held."
   (wait-op client op timeout))
 
 (defun subscribe (client subscriptions &key (qos 0) subscription-identifier user-properties
-                                            timeout)
+                                            timeout handler)
   "Subscribe to one or more topic filters. SUBSCRIPTIONS is a filter string, a
 list (filter &key qos no-local retain-as-published retain-handling), a
 SUBSCRIPTION, or a list of these. QOS is the default for bare strings.
 Returns the list of reason codes (granted QoS, or a failure code) and the
-SUBACK properties."
-  (let ((subs (normalize-subscriptions subscriptions qos)))
+SUBACK properties.
+
+HANDLER, a function of (client message), receives the messages whose topics
+these filters match, instead of ON-MESSAGE or RECEIVE-MESSAGE. It runs on the
+delivery thread like ON-MESSAGE, and a message matching several handlers'
+filters goes to each. It replaces any handler the filters had, stays across
+reconnections, and is removed by UNSUBSCRIBE. Without HANDLER, a filter keeps
+the handler it has."
+  (let ((subs (normalize-subscriptions subscriptions qos))
+        (done nil))
     (dolist (s subs) (check-filter (subscription-filter s)))
-    (let* ((props (append (when subscription-identifier
-                            (list :subscription-identifiers (list subscription-identifier)))
-                          (when user-properties
-                            (list :user-properties user-properties))))
-           (result (send-and-wait client (make-op :subscribe)
-                                  (make-instance 'subscribe-packet :subscriptions subs
-                                                                   :properties props)
-                                  timeout))
-           (codes (first result)))
-      (with-client-lock (client)
-        (loop for s in subs
-              for rc in codes
-              unless (reason-code-error-p rc)
-                do (setf (gethash (subscription-filter s) (client-subscriptions client))
-                         (cons s subscription-identifier))))
-      (values codes (second result)))))
+    (let ((previous '()))
+      (when handler
+        ;; Before the SUBSCRIBE goes out: retained messages follow the SUBACK
+        ;; at once.
+        (with-client-lock (client)
+          (dolist (s subs)
+            (let ((filter (subscription-filter s)))
+              (push (cons filter (gethash filter (client-handlers client))) previous)
+              (setf (gethash filter (client-handlers client))
+                    (cons (handler-match-filter filter) handler))))))
+      (flet ((restore (filter)
+               (let ((old (cdr (assoc filter previous :test #'equal))))
+                 (if old
+                     (setf (gethash filter (client-handlers client)) old)
+                     (remhash filter (client-handlers client))))))
+        (unwind-protect
+             (let* ((props (append (when subscription-identifier
+                                     (list :subscription-identifiers
+                                           (list subscription-identifier)))
+                                   (when user-properties
+                                     (list :user-properties user-properties))))
+                    (result (send-and-wait client (make-op :subscribe)
+                                           (make-instance 'subscribe-packet
+                                                          :subscriptions subs
+                                                          :properties props)
+                                           timeout))
+                    (codes (first result)))
+               (with-client-lock (client)
+                 (loop for s in subs
+                       for rc in codes
+                       do (if (reason-code-error-p rc)
+                              (when handler (restore (subscription-filter s)))
+                              (setf (gethash (subscription-filter s)
+                                             (client-subscriptions client))
+                                    (cons s subscription-identifier)))))
+               (setf done t)
+               (values codes (second result)))
+          (unless (or done (null handler))
+            (with-client-lock (client)
+              (dolist (s subs) (restore (subscription-filter s))))))))))
+
+(defun handler-match-filter (filter)
+  "The filter a handler for FILTER matches topics against: without the
+$share/NAME/ prefix of a shared subscription."
+  (multiple-value-bind (share-name real) (parse-shared-subscription filter)
+    (if (and share-name (not (eq share-name :invalid))) real filter)))
 
 (defun unsubscribe (client filters &key user-properties timeout)
   "Unsubscribe from FILTERS (a string or list of strings). Returns the list of
@@ -1194,7 +1246,9 @@ reason codes and the UNSUBACK properties."
                                                                    user-properties)))
                                 timeout)))
     (with-client-lock (client)
-      (dolist (f filters) (remhash f (client-subscriptions client))))
+      (dolist (f filters)
+        (remhash f (client-subscriptions client))
+        (remhash f (client-handlers client))))
     (values (first result) (second result))))
 
 (defun resubscribe-all (client)
