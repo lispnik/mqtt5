@@ -122,7 +122,11 @@ presented none.")
 
 (defclass transport ()
   ((socket :initarg :socket :reader transport-socket)
-   (stream :initarg :stream :reader transport-stream)
+   ;; The stream packets are read from and written to: the socket's, the TLS
+   ;; stream, or a WEBSOCKET-STREAM over either.
+   (stream :initarg :stream :accessor transport-stream)
+   ;; The socket or TLS stream, before any WebSocket framing.
+   (base-stream :initarg :stream :reader transport-base-stream)
    (io-mode :initarg :io-mode :initform :full-duplex :reader transport-io-mode)
    (tls-backend :initarg :tls-backend :initform nil :reader transport-tls-backend)
    (send-lock :initform (bt:make-lock "mqtt5 transport") :reader transport-send-lock)
@@ -151,7 +155,8 @@ presented none.")
   "The TLS peer's PEER-CERTIFICATE, or NIL (plain TCP, or no certificate)."
   (let ((backend (transport-tls-backend transport)))
     (and backend
-         (ignore-errors (tls-backend-peer-certificate backend (transport-stream transport))))))
+         (ignore-errors (tls-backend-peer-certificate backend
+                                                     (transport-base-stream transport))))))
 
 (defun make-tcp-socket-transport (sock)
   (make-instance 'transport :socket sock :stream (usocket:socket-stream sock)
@@ -170,9 +175,10 @@ presented none.")
                                 :tls-backend backend
                                 :peer (socket-peer-string sock)))))
 
-(defun open-transport (host port &key tls (connect-timeout 30))
+(defun open-transport (host port &key tls (connect-timeout 30) websocket)
   "Connect to HOST:PORT, with TLS if TLS is true (T, a TLS-OPTIONS, or a plist
-of MAKE-TLS-OPTIONS arguments)."
+of MAKE-TLS-OPTIONS arguments). WEBSOCKET, a request path, carries MQTT over
+WebSocket (section 6)."
   ;; :CONNECTION-TIMEOUT, not :TIMEOUT: usocket also makes :TIMEOUT the
   ;; stream's read timeout, which would drop any connection idle for longer
   ;; than CONNECT-TIMEOUT even though keep alive is what bounds idleness.
@@ -181,14 +187,22 @@ of MAKE-TLS-OPTIONS arguments)."
                                                 :nodelay t))
         (ok nil))
     (unwind-protect
-         (prog1 (if tls
-                    (let ((options (ensure-tls-options tls)))
-                      (make-tls-socket-transport sock options
-                                                 :hostname (or (tls-options-hostname options)
-                                                               host)
-                                                 :timeout connect-timeout))
-                    (make-tcp-socket-transport sock))
-           (setf ok t))
+         (let ((transport
+                 (if tls
+                     (let ((options (ensure-tls-options tls)))
+                       (make-tls-socket-transport sock options
+                                                  :hostname (or (tls-options-hostname options)
+                                                                host)
+                                                  :timeout connect-timeout))
+                     (make-tcp-socket-transport sock))))
+           (when websocket
+             (with-timeout-watchdog (connect-timeout
+                                     (lambda ()
+                                       (ignore-errors (usocket:socket-shutdown sock :io))))
+               (funcall 'websocket-upgrade transport :host host :port port
+                                                    :path websocket :tls tls)))
+           (setf ok t)
+           transport)
       (unless ok (ignore-errors (usocket:socket-close sock))))))
 
 (defconstant +send-chunk+ 16384

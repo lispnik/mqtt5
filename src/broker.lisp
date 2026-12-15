@@ -1102,17 +1102,17 @@ allows short bursts."
 ;;; ------------------------------------------------------------------
 ;;; Connection threads
 
-(defun serve-connection (broker sock tls)
+(defun serve-connection (broker sock tls websocket)
   "Run a connection accepted while counted as pending (RESERVE-PENDING)."
   (let ((cell (list nil)))
-    (unwind-protect (%serve-connection broker sock tls cell)
+    (unwind-protect (%serve-connection broker sock tls websocket cell)
       ;; Uncount it if it ended before its CONNECT was accepted.
       (with-broker-lock (broker)
         (if (car cell)
             (release-pending broker (car cell))
             (decf (broker-pending-count broker)))))))
 
-(defun %serve-connection (broker sock tls cell)
+(defun %serve-connection (broker sock tls websocket cell)
   (let* ((deadline (+ (now) (broker-connect-timeout broker)))
          (transport
            (handler-case
@@ -1123,7 +1123,21 @@ allows short bursts."
              (error (e)
                (log-event :info "TLS handshake failed: ~a" e)
                (ignore-errors (usocket:socket-close sock))
-               (return-from %serve-connection))))
+               (return-from %serve-connection)))))
+    (when websocket
+      ;; The opening handshake counts against the connect timeout too.
+      (handler-case
+          (with-timeout-watchdog ((max 0.1 (- deadline (now)))
+                                  (lambda () (transport-shutdown transport)))
+            (websocket-upgrade transport :server t :path websocket))
+        (error (e)
+          (log-event :info "WebSocket handshake failed: ~a" e)
+          (transport-close transport)
+          (return-from %serve-connection))))
+    (%serve-transport broker transport deadline cell)))
+
+(defun %serve-transport (broker transport deadline cell)
+  (let* ((sock (transport-socket transport))
          (conn (make-instance 'broker-connection :broker broker :transport transport
                                                  :connect-deadline deadline)))
     (setf (car cell) conn)
@@ -1139,7 +1153,7 @@ allows short bursts."
     (with-broker-lock (broker)
       (unless (broker-running broker)
         (transport-close transport)
-        (return-from %serve-connection))
+        (return-from %serve-transport))
       (setf (gethash conn (broker-connections broker)) t))
     (setf (conn-writer-thread conn)
           (spawn "mqtt5 broker writer" (lambda () (writer-loop conn))))
@@ -1209,7 +1223,7 @@ are already; then return NIL, logging at most once a second."
             nil)
           (progn (incf (broker-pending-count broker)) t)))))
 
-(defun accept-loop (broker listener tls)
+(defun accept-loop (broker listener tls websocket)
   (loop while (broker-running broker)
         do (handler-case
                (when (usocket:wait-for-input listener :timeout 0.25 :ready-only t)
@@ -1225,7 +1239,7 @@ are already; then return NIL, logging at most once a second."
                                                      (decf (broker-pending-count broker)))
                                                    (ignore-errors (usocket:socket-close sock)))))
                              (spawn "mqtt5 broker connection"
-                                    (lambda () (serve-connection broker sock tls)))))
+                                    (lambda () (serve-connection broker sock tls websocket)))))
                          (progn (count-stat broker connections-rejected)
                                 (ignore-errors (usocket:socket-close sock)))))))
              (error (e)
@@ -1292,16 +1306,16 @@ lock held."
                           (declare (ignore e))
                           (ignore-errors (stop-broker broker)))))
     (dolist (spec (broker-listener-specs broker))
-      (destructuring-bind (&key (host "0.0.0.0") (port 1883) tls) spec
+      (destructuring-bind (&key (host "0.0.0.0") (port 1883) tls websocket) spec
         (let* ((tls (and tls (ensure-tls-options tls)))
                (listener (open-listener host port)))
           (when tls (find-tls-backend (tls-options-backend tls)))
           (push (list listener spec) (broker-listeners broker))
           (push (spawn (format nil "mqtt5 broker accept ~d" (listener-port listener))
-                       (lambda () (accept-loop broker listener tls)))
+                       (lambda () (accept-loop broker listener tls websocket)))
                 (broker-threads broker))
-          (log-event :info "listening on ~a:~d~:[~; (TLS)~]"
-                     host (listener-port listener) tls))))
+          (log-event :info "listening on ~a:~d~:[~; (TLS)~]~:[~; (WebSocket)~]"
+                     host (listener-port listener) tls websocket))))
     (setf (broker-listeners broker) (nreverse (broker-listeners broker)))
     (push (spawn "mqtt5 broker housekeeping" (lambda () (housekeeping-loop broker)))
           (broker-threads broker))

@@ -191,9 +191,10 @@ that expect a full handshake start from an empty cache."
   (let ((l (usocket:socket-listen "127.0.0.1" 0 :reuse-address t)))
     (prog1 (usocket:get-local-port l) (usocket:socket-close l))))
 
-(defmacro with-mosquitto ((port-var &key tls) &body body)
+(defmacro with-mosquitto ((port-var &key tls websocket) &body body)
   "Run mosquitto on a free port for BODY. TLS (requires ENSURE-PKI) enables a
-TLS listener that requires client certificates."
+TLS listener that requires client certificates. WEBSOCKET makes the listener
+carry MQTT over WebSocket."
   (let ((proc (gensym)) (conf (gensym)))
     `(let* ((,port-var (free-port))
             (,conf (format nil "~a/mqtt5-mosquitto-~d.conf"
@@ -203,6 +204,8 @@ TLS listener that requires client certificates."
        (with-open-file (out ,conf :direction :output :if-exists :supersede)
          (format out "listener ~d 127.0.0.1~%allow_anonymous true~%persistence false~%"
                  ,port-var)
+         (when ,websocket
+           (format out "protocol websockets~%"))
          (when ,tls
            (format out "cafile ~a~%certfile ~a~%keyfile ~a~%require_certificate true~%"
                    (pki-file "ca.crt") (pki-file "server.crt") (pki-file "server.key"))))

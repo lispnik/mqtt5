@@ -361,7 +361,7 @@ yourself, two restarts are available:
 may carry a code.
 
 Sessions and retained messages are kept in memory. There is no persistence
-across broker restarts, no WebSocket transport and no bridging.
+across broker restarts and no bridging.
 
 ## Logging
 
@@ -397,9 +397,38 @@ How each backend is driven:
   and its authentication. That is standard TLS 1.3 behaviour, but note it if
   you connect to one host with different credentials.
 
+## WebSocket
+
+MQTT can be carried over WebSocket (section 6), for browsers and networks
+that pass only HTTP(S). A listener with `:websocket` accepts the WebSocket
+opening handshake, either on any path (`t`) or only on the path given. With
+`:tls`, the listener serves `wss`. A broker can mix listeners freely:
+
+```lisp
+(mqtt5:make-broker :listeners '((:port 1883)
+                                (:port 8080 :websocket "/mqtt")
+                                (:port 8443 :websocket "/mqtt"
+                                 :tls (:certificate "server.crt" :key "server.key"))))
+```
+
+A client connects with `:websocket t` for the path `/mqtt`, or with a path
+string. The port then defaults to 80, or 443 with `:tls`:
+
+```lisp
+(mqtt5:make-client :host "broker.example.com" :websocket t :tls t)  ; wss://broker.example.com/mqtt
+```
+
+Both ends offer and select the `mqtt` subprotocol. Packets travel in binary
+frames: a packet may span frames and a frame may carry several packets. Pings
+are answered, and a close frame ends the connection. The broker closes a
+connection that sends MQTT in a text frame (MQTT-6.0.0-1), that sends an
+unmasked frame, or that does not finish the handshake within
+`:connect-timeout`. A handshake the server refuses signals
+`websocket-handshake-failed` on the client.
+
 ## Tests
 
-`make test` runs 770 checks:
+`make test` runs 810 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.
@@ -408,10 +437,12 @@ How each backend is driven:
 - **Client edge cases:** scripted with a fake server.
 - **TLS:** both backends on both sides, including mutual TLS, a rogue CA,
   host-name mismatch and concurrent traffic on one connection.
-- **Interoperability:** with Eclipse Mosquitto.
+- **WebSocket:** the handshake and framing rules, ws and wss with both TLS
+  backends, and frames arriving in short reads.
+- **Interoperability:** with Eclipse Mosquitto, over TCP, TLS and WebSocket.
 
 The TLS tests need `openssl` and the interop tests need `mosquitto`,
-`mosquitto_pub` and `mosquitto_sub`. Without those tools the tests are
+`mosquitto_pub` and `mosquitto_sub`, version 2.1 or later for WebSocket. Without those tools the tests are
 skipped, not failed.
 
 `make fuzz` fuzzes the codec and a live broker for a few minutes and exits

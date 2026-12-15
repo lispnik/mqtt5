@@ -7,7 +7,7 @@ test:
 	  --eval '(asdf:load-system "mqtt5/tests")' \
 	  --eval '(uiop:quit (if (uiop:symbol-call :mqtt5/tests :run-tests) 0 1))'
 
-EXAMPLES = pubsub subscriptions sessions request-response broker tls
+EXAMPLES = pubsub subscriptions sessions request-response broker tls websocket
 
 examples:
 	@for e in $(EXAMPLES); do \
