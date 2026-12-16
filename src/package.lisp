@@ -128,6 +128,16 @@
    #:broker-retained-messages
    #:broker-clear-retained
    #:broker-stats
+   ;; Bridges
+   #:bridge
+   #:make-bridge
+   #:bridge-name
+   #:bridge-state
+   #:bridge-status
+   #:broker-bridges
+   #:broker-bridge
+   #:broker-add-bridge
+   #:broker-remove-bridge
    ;; Persistence
    #:make-file-store
    #:make-memory-store
