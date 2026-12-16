@@ -25,8 +25,11 @@
                (:file "message")
                (:file "transport")
                (:file "websocket")
+               (:file "store")
                (:file "client")
-               (:file "broker"))
+               (:file "client-persistence")
+               (:file "broker")
+               (:file "persistence"))
   :in-order-to ((test-op (test-op "mqtt5/tests"))))
 
 (asdf:defsystem "mqtt5/cl+ssl"
@@ -60,7 +63,8 @@
                (:file "client-tests")
                (:file "tls-tests")
                (:file "interop-tests")
-               (:file "websocket-tests"))
+               (:file "websocket-tests")
+               (:file "persistence-tests"))
   :perform (test-op (o c)
              (unless (uiop:symbol-call :mqtt5/tests :run-tests)
                (error "mqtt5 tests failed"))))

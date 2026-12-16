@@ -25,7 +25,7 @@
   kind
   packet-id
   packet
-  (state :queued)            ; publish: :queued :sent :pubrel
+  (state :queued)            ; publish: :storing (session store) :queued :sent :pubrel
   (done nil)
   (result nil)
   (error nil)
@@ -77,7 +77,11 @@
    (max-queued-messages :initarg :max-queued-messages :initform 10000
                         :reader client-max-queued-messages)
    (write-timeout :initarg :write-timeout :initform 30 :reader client-write-timeout)
+   (session-store :initarg :session-store :initform nil :reader client-session-store)
    ;; Runtime state
+   (store-open :initform nil :accessor client-store-open)
+   ;; Publishes in the session store: packet id -> (op . encoded PUBLISH).
+   (stored-ops :initform (make-hash-table) :reader client-stored-ops)
    (lock :initform (bt:make-recursive-lock "mqtt5 client") :reader client-lock)
    (cv :initform (bt:make-condition-variable) :reader client-cv)
    (transport :initform nil :accessor client-transport)
@@ -140,7 +144,7 @@
                                         auto-reconnect reconnect-delay max-reconnect-delay
                                         resubscribe connect-timeout operation-timeout
                                         max-queued-messages write-timeout websocket
-                                        websocket-headers url)
+                                        websocket-headers url session-store)
   "Create an MQTT v5 client. Nothing happens on the network until CONNECT.
 
 HOST, PORT        Broker address. PORT defaults to 1883, or 8883 with TLS; with
@@ -193,7 +197,13 @@ MAX-QUEUED-MESSAGES  Limit on QoS 0 messages waiting for RECEIVE-MESSAGE, and
 WRITE-TIMEOUT     Seconds a send may make no progress before the connection is
                   treated as lost (default 30; NIL waits forever). A server
                   that stops reading would otherwise block the client, keep
-                  alive included, until TCP gives up."
+                  alive included, until TCP gives up.
+SESSION-STORE     A store (MAKE-FILE-STORE, MAKE-MEMORY-STORE) in which to keep
+                  the client's session state, so that a new client on the same
+                  store, after a crash or restart, resends unacknowledged QoS
+                  1/2 publishes and recognises QoS 2 duplicates (4.1). Use it
+                  with CLEAN-START NIL and a SESSION-EXPIRY-INTERVAL. CONNECT
+                  opens the store and DISCONNECT closes it."
   (declare (ignore host port tls client-id clean-start keep-alive session-expiry-interval
                    username password will user-properties receive-maximum
                    maximum-packet-size topic-alias-maximum auto-topic-alias
@@ -201,7 +211,7 @@ WRITE-TIMEOUT     Seconds a send may make no progress before the connection is
                    authentication-method authentication-data auth-handler on-message
                    on-connect on-disconnect auto-reconnect reconnect-delay
                    max-reconnect-delay resubscribe connect-timeout operation-timeout
-                   max-queued-messages write-timeout websocket))
+                   max-queued-messages write-timeout websocket session-store))
   (loop for (name . value) in websocket-headers do (check-header name value))
   ;; Explicit arguments come first, so they win over what the URL says.
   (apply #'make-instance 'client
@@ -351,7 +361,7 @@ are in use."
         (loop
           (let ((id (1+ (mod (client-next-packet-id client) 65535))))
             (setf (client-next-packet-id client) id)
-            (unless (gethash id ops)
+            (unless (or (gethash id ops) (gethash id (client-stored-ops client)))
               (return-from allocate-packet-id id)))))
       (bt:condition-wait (client-cv client) (client-lock client) :timeout 1))))
 
@@ -411,8 +421,10 @@ the lock held."
              (unless (op-done op)
                (setf (op-state op) :sent)
                (incf (client-sent-count client))
+               (store-op-sent client op)
                (handler-case (%send-publish client (op-packet op))
                  (packet-too-large (e)
+                   (forget-op client op)
                    (finish-op client op :error e))
                  (mqtt-error ()
                    ;; Connection failed; the reader will notice. The op stays
@@ -534,10 +546,12 @@ the lock held."
   "The server has no session for us: drop acknowledgement state and fail
 publishes that were already sent (MQTT-3.2.2-5). Unsent publishes stay queued."
   (clrhash (client-inbound-qos2 client))
+  (store-inbound-qos2-clear client)
   (setf (client-inbound-unacked client) 0)
   (let ((ops (loop for op being the hash-values of (client-ops client) collect op)))
     (dolist (op ops)
       (when (and (eq (op-kind op) :publish) (member (op-state op) '(:sent :pubrel)))
+        (forget-op client op)
         (finish-op client op :error (make-condition 'session-lost)))))
   (setf (client-sent-count client) 0))
 
@@ -584,7 +598,9 @@ in their original order (4.4)."
             (client-last-send client) (now)
             (client-ping-sent-at client) nil)
       (let ((assigned (getf props :assigned-client-identifier)))
-        (when assigned (setf (client-client-id client) assigned)))
+        (when assigned
+          (setf (client-client-id client) assigned)
+          (store-client-id client)))
       (let ((sei (getf props :session-expiry-interval)))
         (when sei (setf (client-session-expiry-interval client) sei)))
       (clrhash (client-inbound-aliases client))
@@ -666,6 +682,8 @@ the refusal names another server."
   (when (connectedp client)
     (error 'mqtt-error :message "client is already connected"))
   (setf (client-stopping client) nil)
+  (with-client-lock (client)
+    (open-session-store client))
   (let ((tried (list (client-server client))))
     (flet ((redirect-allowed-p (condition)
              (redirect-server client condition tried)))
@@ -891,43 +909,58 @@ CONDITION and report it to ON-DISCONNECT."
     (let ((op (gethash (packet-id p) (client-ops client))))
       (if (and op (eq (op-kind op) :publish) (eq (op-state op) :sent)
                (= 1 (packet-qos (op-packet op))))
-          (finish-op client op
+          (progn
+           (forget-op client op)
+           (finish-op client op
                      :result (packet-reason-code p)
                      :error (when (reason-code-error-p (packet-reason-code p))
                               (make-condition 'operation-failed
                                               :operation :publish
                                               :reason-code (packet-reason-code p)
-                                              :properties (packet-properties p))))
+                                              :properties (packet-properties p)))))
           (log-event :debug "PUBACK for unknown packet id ~d" (packet-id p)))
       (pump-queue client))))
 
 (defmethod handle-packet ((client client) (p pubrec-packet) gen)
   (declare (ignore gen))
-  (with-client-lock (client)
-    (let ((op (gethash (packet-id p) (client-ops client)))
-          (rc (packet-reason-code p)))
-      (cond
-        ((and op (eq (op-kind op) :publish) (member (op-state op) '(:sent :pubrel))
-              (= 2 (packet-qos (op-packet op))))
-         (if (reason-code-error-p rc)
-             (progn
-               (finish-op client op :error (make-condition 'operation-failed
-                                                           :operation :publish
-                                                           :reason-code rc
-                                                           :properties (packet-properties p)))
-               (pump-queue client))
-             (progn
-               (setf (op-state op) :pubrel
-                     (op-result op) rc)
-               (%send client (make-instance 'pubrel-packet :id (packet-id p))))))
-        (t
-         (%send client (make-instance 'pubrel-packet :id (packet-id p) :reason-code #x92)))))))
+  (let ((lsn nil) (transport nil))
+    (with-client-lock (client)
+      (let ((op (gethash (packet-id p) (client-ops client)))
+            (rc (packet-reason-code p)))
+        (cond
+          ((and op (eq (op-kind op) :publish) (member (op-state op) '(:sent :pubrel))
+                (= 2 (packet-qos (op-packet op))))
+           (if (reason-code-error-p rc)
+               (progn
+                 (forget-op client op)
+                 (finish-op client op :error (make-condition 'operation-failed
+                                                             :operation :publish
+                                                             :reason-code rc
+                                                             :properties (packet-properties p)))
+                 (pump-queue client)
+                 (return-from handle-packet))
+               (progn
+                 (setf (op-state op) :pubrel
+                       (op-result op) rc
+                       lsn (store-op-pubrel client op)
+                       transport (client-transport client))
+                 (unless lsn
+                   (%send client (make-instance 'pubrel-packet :id (packet-id p)))
+                   (return-from handle-packet)))))
+          (t
+           (%send client (make-instance 'pubrel-packet :id (packet-id p) :reason-code #x92))
+           (return-from handle-packet)))))
+    ;; With a session store, PUBREL waits until its state is durable: once the
+    ;; server has it, the message must never be resent as a PUBLISH.
+    (wait-durable client lsn)
+    (%send client (make-instance 'pubrel-packet :id (packet-id p)) :transport transport)))
 
 (defmethod handle-packet ((client client) (p pubcomp-packet) gen)
   (declare (ignore gen))
   (with-client-lock (client)
     (let ((op (gethash (packet-id p) (client-ops client))))
       (when (and op (eq (op-kind op) :publish) (eq (op-state op) :pubrel))
+        (forget-op client op)
         (finish-op client op
                    :result (op-result op)
                    :error (when (reason-code-error-p (packet-reason-code p))
@@ -944,6 +977,7 @@ CONDITION and report it to ON-DISCONNECT."
       (if (gethash id (client-inbound-qos2 client))
           (progn
             (remhash id (client-inbound-qos2 client))
+            (store-inbound-qos2-delete client id)
             (decf (client-inbound-unacked client))
             (%send client (make-instance 'pubcomp-packet :id id)))
           (%send client (make-instance 'pubcomp-packet :id id :reason-code #x92))))))
@@ -1003,7 +1037,8 @@ CONDITION and report it to ON-DISCONNECT."
                (%send client (make-instance 'pubrec-packet :id id))
                (return-from handle-packet))
              (setf (gethash id (client-inbound-qos2 client)) t
-                   ack :pubrec)))
+                   ack :pubrec)
+             (store-inbound-qos2 client id)))
         (when ack
           (when (>= (client-inbound-unacked client) (client-receive-maximum client))
             (violation #x93 "server exceeded our receive maximum"))
@@ -1018,6 +1053,10 @@ CONDITION and report it to ON-DISCONNECT."
         (mailbox-put (client-delivery-mailbox client) (list message ack id gen))))))
 
 (defun send-ack (client gen kind id)
+  (when (eq kind :pubrec)
+    ;; The packet identifier must be durable first, so that the server's
+    ;; resend after a restart is recognised as a duplicate.
+    (wait-all-durable client))
   (with-client-lock (client)
     (when (and (= gen (client-generation client)) (connectedp client))
       (handler-case
@@ -1156,7 +1195,8 @@ sent after reconnection."
                           (t (error 'not-connected)))
                     t))
             (return nil))
-          (let ((op (with-client-lock (client)
+          (let* ((lsn nil)
+                 (op (with-client-lock (client)
                       (when (publish-within-limits-p client qos retain)
                         (unless (or (connectedp client) (reconnecting-p client))
                           (error 'not-connected))
@@ -1169,9 +1209,20 @@ sent after reconnection."
                         (let ((op (register-op client (make-op :publish
                                                                :packet-id (packet-id packet)
                                                                :packet packet))))
-                          (fifo-push (client-queue client) op)
-                          (pump-queue client)
+                          (if (client-store-open client)
+                              ;; Sent once its record is durable, below.
+                              (progn (setf (op-state op) :storing)
+                                     (setf lsn (store-publish-op client op)))
+                              (progn (fifo-push (client-queue client) op)
+                                     (pump-queue client)))
                           op)))))
+            (when lsn
+              (wait-durable client lsn)
+              (with-client-lock (client)
+                (when (and (not (op-done op)) (eq (op-state op) :storing))
+                  (setf (op-state op) :queued)
+                  (fifo-push (client-queue client) op)
+                  (pump-queue client))))
             (when op
               (return (if wait (wait-op client op timeout) op))))))))
 
@@ -1500,7 +1551,8 @@ SESSION-EXPIRY-INTERVAL changes how long the server keeps the session."
       (setf (client-state client) :disconnected
             (client-reader-thread client) nil
             (client-keepalive-thread client) nil
-            (client-reconnect-thread client) nil))
+            (client-reconnect-thread client) nil)
+      (close-session-store client))
     client))
 
 (defmacro with-client ((var &rest args) &body body)
