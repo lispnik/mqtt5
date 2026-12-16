@@ -145,6 +145,58 @@
         (is (= #x94 (packet-reason-code reply)))
         (ignore-errors (disconnect c))))))
 
+;; An alias above the maximum we sent in CONNECT (MQTT-3.3.2-10, -11), or
+;; any alias when we sent none (MQTT-3.1.2-27), is Topic Alias invalid; an
+;; alias with no mapping on this connection is a protocol error (3.3.2.3.4).
+(test inbound-topic-alias-errors
+  (dolist (case '((0 1 "t" #x94) (4 3 "" #x82)))
+    (destructuring-bind (max alias topic code) case
+      (let ((reply nil))
+        (with-fake-server (port s)
+            (progn
+              (fake-accept s)
+              (write-packet (make-instance 'publish-packet :topic topic
+                                                           :properties (list :topic-alias alias))
+                            s)
+              (setf reply (read-packet s)))
+          (let ((c (make-client :host "127.0.0.1" :port port :topic-alias-maximum max
+                                :keep-alive 0)))
+            (connect c)
+            (is (wait-until (lambda () reply)))
+            (is (typep reply 'disconnect-packet))
+            (is (eql code (and (typep reply 'disconnect-packet) (packet-reason-code reply))))
+            (ignore-errors (disconnect c))))))))
+
+(test inbound-topic-aliases-reset-on-reconnect
+  ;; A mapping from the previous connection is not carried forward
+  ;; (MQTT-3.3.2-7): an alias-only PUBLISH on the new one is a protocol error.
+  (let ((reply nil))
+    (with-fake-server (port s)
+        (progn
+          (fake-accept s)
+          (write-packet (make-instance 'publish-packet :topic "long/topic" :payload "1"
+                                                       :properties '(:topic-alias 1))
+                        s)
+          (setf reply (read-packet s)))
+      (let ((c (make-client :host "127.0.0.1" :port port :topic-alias-maximum 4 :keep-alive 0)))
+        (connect c)
+        (is (equal "long/topic" (message-topic (receive-message c :timeout 2))))
+        (disconnect c)))
+    (is (typep reply 'disconnect-packet))
+    (setf reply nil)
+    (with-fake-server (port s)
+        (progn
+          (fake-accept s)
+          (write-packet (make-instance 'publish-packet :topic "" :payload "2"
+                                                       :properties '(:topic-alias 1))
+                        s)
+          (setf reply (read-packet s)))
+      (let ((c (make-client :host "127.0.0.1" :port port :topic-alias-maximum 4 :keep-alive 0)))
+        (connect c)
+        (is (wait-until (lambda () reply)))
+        (is (eql #x82 (and (typep reply 'disconnect-packet) (packet-reason-code reply))))
+        (ignore-errors (disconnect c))))))
+
 (test client-receive-maximum-violation
   (let ((reply nil))
     (with-fake-server (port s)

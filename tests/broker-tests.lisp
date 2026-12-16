@@ -308,6 +308,133 @@
       (let ((p (raw-read s)))
         (is (= #x94 (packet-reason-code p)) "alias above maximum")))))
 
+;;; Outbound topic aliases (3.3.2.3.4)
+
+(defun raw-subscribe (s filter &key (qos 0))
+  (raw-send s (make-instance 'subscribe-packet
+                             :id 1 :subscriptions (list (make-subscription filter :qos qos))))
+  (raw-read s))
+
+(defun read-publishes (s n)
+  "Read N PUBLISH packets, as a list of (topic alias) in arrival order."
+  (loop repeat n
+        for p = (raw-read s)
+        collect (if (typep p 'publish-packet)
+                    (list (packet-topic p) (getf (packet-properties p) :topic-alias))
+                    p)))
+
+(test outbound-topic-aliases-lru
+  ;; The second PUBLISH on a topic carries only the alias and an empty topic
+  ;; name; with every alias in use the least recently used one is reassigned;
+  ;; aliases never exceed the client's maximum (MQTT-3.3.2-11); short topics
+  ;; are sent in full.
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-connect s :client-id "raw" :properties '(:topic-alias-maximum 2))
+      (is (typep (raw-subscribe s "#") 'suback-packet))
+      (dolist (topic '("oa/aaaa" "oa/aaaa" "oa/bbbb" "oa/aaaa" "oa/cccc" "oa/bbbb"
+                       "oa/cccc" "x/y" "x/y"))
+        (broker-publish *broker* topic "m"))
+      (is (equal '(("oa/aaaa" 1) ("" 1) ("oa/bbbb" 2) ("" 1)
+                   ("oa/cccc" 2)      ; replaces oa/bbbb, the least recently used
+                   ("oa/bbbb" 1)      ; replaces oa/aaaa
+                   ("" 2)
+                   ("x/y" nil) ("x/y" nil))
+                 (read-publishes s 9))))))
+
+(test outbound-topic-aliases-not-advertised
+  ;; No Topic Alias Maximum, or 0, means no aliases (MQTT-3.1.2-27).
+  (with-test-broker ()
+    (dolist (props '(() (:topic-alias-maximum 0)))
+      (with-raw-connection (s)
+        (raw-connect s :client-id "raw" :properties props)
+        (raw-subscribe s "#")
+        (dotimes (i 2) (broker-publish *broker* "no/alias/topic" "m"))
+        (is (equal '(("no/alias/topic" nil) ("no/alias/topic" nil))
+                   (read-publishes s 2))))))
+  ;; Nor when the broker is told not to use them.
+  (with-test-broker (:outbound-topic-aliases nil)
+    (with-raw-connection (s)
+      (raw-connect s :client-id "raw" :properties '(:topic-alias-maximum 5))
+      (raw-subscribe s "#")
+      (dotimes (i 2) (broker-publish *broker* "no/alias/topic" "m"))
+      (is (equal '(("no/alias/topic" nil) ("no/alias/topic" nil))
+                 (read-publishes s 2))))))
+
+(test outbound-topic-aliases-reset-on-reconnect
+  ;; Aliases belong to a network connection (MQTT-3.3.2-7): the QoS 1
+  ;; messages resent to a resumed session start with the full topic.
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-connect s :client-id "resume" :clean-start t
+                     :properties '(:topic-alias-maximum 4 :session-expiry-interval 60))
+      (raw-subscribe s "#" :qos 1)
+      (dotimes (i 2) (broker-publish *broker* "resend/topic" "m" :qos 1))
+      ;; Not acknowledged.
+      (is (equal '(("resend/topic" 1) ("" 1)) (read-publishes s 2))))
+    (with-raw-connection (s)
+      (let ((ack (raw-connect s :client-id "resume" :clean-start nil
+                                :properties '(:topic-alias-maximum 4
+                                              :session-expiry-interval 60))))
+        (is (packet-session-present ack)))
+      (let ((resent (loop repeat 2 collect (raw-read s))))
+        (is (every (lambda (p) (and (typep p 'publish-packet) (packet-dup p))) resent))
+        (is (equal '(("resend/topic" 1) ("" 1))
+                   (mapcar (lambda (p) (list (packet-topic p)
+                                             (getf (packet-properties p) :topic-alias)))
+                           resent)))
+        (dolist (p resent)
+          (raw-send s (make-instance 'puback-packet :id (packet-id p))))))
+    ;; A client that no longer accepts aliases gets none on resend.
+    (broker-publish *broker* "resend/topic" "m" :qos 1)
+    (with-raw-connection (s)
+      (raw-connect s :client-id "resume" :clean-start nil
+                     :properties '(:session-expiry-interval 60))
+      (let ((p (raw-read s)))
+        (is (typep p 'publish-packet))
+        (is (equal "resend/topic" (packet-topic p)))
+        (is (null (getf (packet-properties p) :topic-alias)))))))
+
+(test outbound-topic-alias-respects-maximum-packet-size
+  ;; Assigning an alias adds 3 octets. A packet that only fits without them
+  ;; is sent in full, without an alias (3.1.2.11.4); a smaller one later on
+  ;; the same topic gets one.
+  (let* ((topic "size/topic/name")
+         (full (length (encode-packet (make-instance 'publish-packet :topic topic
+                                                                     :payload "0123456789")))))
+    (with-test-broker ()
+      (with-raw-connection (s)
+        (raw-connect s :client-id "raw"
+                       :properties (list :topic-alias-maximum 4 :maximum-packet-size full))
+        (raw-subscribe s "#")
+        (broker-publish *broker* topic "0123456789")
+        (broker-publish *broker* topic "0123456789")
+        (broker-publish *broker* topic "0123")
+        (broker-publish *broker* topic "0123456789")
+        (broker-publish *broker* topic "0123456789x") ; too large even with an alias
+        (broker-publish *broker* topic "end")
+        (is (equal `((,topic nil) (,topic nil) (,topic 1) ("" 1) ("" 1))
+                   (read-publishes s 5)))))))
+
+(test outbound-topic-aliases-end-to-end
+  ;; Our client resolves the aliases the broker sends, including when the
+  ;; table is too small for the topics in use and aliases are reassigned.
+  (with-test-broker ()
+    (dolist (max '(16 2))
+      (with-test-client (sub :client-id "sub" :topic-alias-maximum max)
+        (subscribe sub "e2e/#" :qos 1)
+        (with-test-client (pub :client-id "pub")
+          (let ((sent (loop for i below 60
+                            collect (format nil "e2e/topic/number/~d" (mod (* i 7) 5)))))
+            (loop for topic in sent for i from 0
+                  do (publish pub topic topic :qos (mod i 2)))
+            (let ((ms (receive-all sub)))
+              (is (= 60 (length ms)))
+              (is (every (lambda (m) (equal (message-topic m) (message-payload-string m)))
+                         ms))
+              (is (equal sent (mapcar #'message-topic ms)))
+              (is (notany (lambda (m) (message-property m :topic-alias)) ms)))))))))
+
 (test server-receive-maximum-is-honoured
   (with-test-broker (:receive-maximum 2)
     (with-test-client (sub :client-id "sub")

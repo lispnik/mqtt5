@@ -110,6 +110,10 @@ broker lock, by connection threads, so they are words updated atomically."
    (retain-available :initarg :retain-available :reader broker-retain-available)
    (maximum-packet-size :initarg :maximum-packet-size :reader broker-maximum-packet-size)
    (topic-alias-maximum :initarg :topic-alias-maximum :reader broker-topic-alias-maximum)
+   (outbound-topic-aliases :initarg :outbound-topic-aliases
+                           :reader broker-outbound-topic-aliases)
+   (outbound-topic-alias-minimum-length :initarg :outbound-topic-alias-minimum-length
+                                        :reader broker-outbound-topic-alias-minimum-length)
    (server-keep-alive :initarg :server-keep-alive :reader broker-server-keep-alive)
    (maximum-session-expiry-interval :initarg :maximum-session-expiry-interval
                                     :reader broker-maximum-session-expiry-interval)
@@ -164,6 +168,8 @@ broker lock, by connection threads, so they are words updated atomically."
    :retain-available t
    :maximum-packet-size 1048576
    :topic-alias-maximum 64
+   :outbound-topic-aliases t
+   :outbound-topic-alias-minimum-length 4
    :server-keep-alive nil
    :maximum-session-expiry-interval nil
    :wildcard-subscription-available t
@@ -195,6 +201,8 @@ broker lock, by connection threads, so they are words updated atomically."
 (defun make-broker (&rest initargs &key listeners receive-maximum maximum-qos
                                         retain-available maximum-packet-size
                                         topic-alias-maximum server-keep-alive
+                                        outbound-topic-aliases
+                                        outbound-topic-alias-minimum-length
                                         maximum-session-expiry-interval
                                         wildcard-subscription-available
                                         subscription-identifiers-available
@@ -226,6 +234,14 @@ SHARED-SUBSCRIPTION-AVAILABLE, RESPONSE-INFORMATION
             Server capabilities reported in CONNACK and enforced.
             MAXIMUM-PACKET-SIZE defaults to 1 MiB; NIL accepts the protocol's
             maximum of 256 MiB.
+OUTBOUND-TOPIC-ALIASES  When true (the default), PUBLISH packets sent to a
+            client that advertised a Topic Alias Maximum use topic aliases:
+            the first PUBLISH on a topic assigns an alias, later ones send the
+            alias and an empty topic name. When all the client's aliases are
+            in use, the least recently used one is reassigned. Aliases belong
+            to one network connection and start afresh on each (3.3.2.3.4).
+OUTBOUND-TOPIC-ALIAS-MINIMUM-LENGTH  Topics shorter than this many characters
+            (default 4) are always sent in full: an alias takes 3 octets.
 MAX-QUEUED-MESSAGES  Per-session limit on QoS 1/2 messages waiting for
             delivery; newer messages are dropped beyond it.
 MAX-SEND-QUEUE  Per-connection limit on packets waiting to be written. A QoS 0
@@ -285,6 +301,7 @@ notification hooks run outside the broker lock, on the connection's thread, so
 they may call the broker API; errors they signal are logged."
   (declare (ignore listeners receive-maximum maximum-qos retain-available
                    maximum-packet-size topic-alias-maximum server-keep-alive
+                   outbound-topic-aliases outbound-topic-alias-minimum-length
                    maximum-session-expiry-interval wildcard-subscription-available
                    subscription-identifiers-available shared-subscription-available
                    response-information max-queued-messages connect-timeout authenticate
@@ -312,6 +329,10 @@ they may call the broker API; errors they signal are logged."
    (maximum-packet-size :initform nil :accessor conn-maximum-packet-size)
    (initial-session-expiry :initform 0 :accessor conn-initial-session-expiry)
    (inbound-aliases :initform (make-hash-table) :reader conn-inbound-aliases)
+   ;; The client's Topic Alias Maximum from CONNECT, and the outbound alias
+   ;; table, which only the writer thread touches.
+   (topic-alias-maximum :initform 0 :accessor conn-topic-alias-maximum)
+   (outbound-aliases :initform nil :accessor conn-outbound-aliases)
    (outbox :initform (make-mailbox) :reader conn-outbox)
    (writer-thread :initform nil :accessor conn-writer-thread)
    (reader-thread :initform nil :accessor conn-reader-thread)
@@ -401,6 +422,112 @@ packet never reports state that a crash could still lose."
     (mailbox-put (conn-outbox conn)
                  (if lsn (make-gated lsn packet-or-octets) packet-or-octets))))
 
+;;; Outbound topic aliases (3.3.2.3.4). An alias is per network connection,
+;;; so they are assigned by the connection's writer thread, in the order
+;;; packets go out; the table goes with the connection and a new connection
+;;; (even one resuming the session) starts with none (MQTT-3.3.2-7). The queued
+;;; packet is built for this send only and is never changed: the writer
+;;; encodes a copy that carries the alias.
+
+(defstruct (aliasable (:constructor make-aliasable (packet octets)))
+  "A PUBLISH queued for a client that accepts topic aliases, with its encoding
+in full."
+  packet octets)
+
+(defstruct (alias-node (:constructor make-alias-node (&optional topic alias)))
+  topic alias prev next)
+
+(defstruct (alias-table (:constructor %make-alias-table))
+  (maximum 0 :type (integer 0 65535))
+  (count 0 :type (integer 0 65535))
+  (by-topic (make-hash-table :test 'equal))
+  ;; Sentinel of a circular list, most recently used first.
+  (lru nil))
+
+(defun make-alias-table (maximum)
+  (let ((sentinel (make-alias-node)))
+    (setf (alias-node-prev sentinel) sentinel
+          (alias-node-next sentinel) sentinel)
+    (%make-alias-table :maximum maximum :lru sentinel)))
+
+(defun alias-node-unlink (node)
+  (setf (alias-node-next (alias-node-prev node)) (alias-node-next node)
+        (alias-node-prev (alias-node-next node)) (alias-node-prev node)))
+
+(defun alias-node-push (table node)
+  (let ((sentinel (alias-table-lru table)))
+    (setf (alias-node-prev node) sentinel
+          (alias-node-next node) (alias-node-next sentinel)
+          (alias-node-prev (alias-node-next sentinel)) node
+          (alias-node-next sentinel) node)))
+
+(defun alias-table-lookup (table topic)
+  "The alias TOPIC is mapped to, marking it most recently used, or NIL."
+  (let ((node (gethash topic (alias-table-by-topic table))))
+    (when node
+      (alias-node-unlink node)
+      (alias-node-push table node)
+      (alias-node-alias node))))
+
+(defun alias-table-next-alias (table)
+  "The alias a new topic would get: an unused one while there are any, else
+the least recently used one."
+  (if (< (alias-table-count table) (alias-table-maximum table))
+      (1+ (alias-table-count table))
+      (alias-node-alias (alias-node-prev (alias-table-lru table)))))
+
+(defun alias-table-assign (table topic alias)
+  "Map TOPIC to ALIAS, the value ALIAS-TABLE-NEXT-ALIAS returned."
+  (if (< (alias-table-count table) (alias-table-maximum table))
+      (incf (alias-table-count table))
+      (let ((victim (alias-node-prev (alias-table-lru table))))
+        (alias-node-unlink victim)
+        (remhash (alias-node-topic victim) (alias-table-by-topic table))))
+  (let ((node (make-alias-node topic alias)))
+    (setf (gethash topic (alias-table-by-topic table)) node)
+    (alias-node-push table node)))
+
+(defun publish-with-alias (packet topic alias)
+  (make-instance 'publish-packet
+                 :topic topic
+                 :payload (packet-payload packet)
+                 :qos (packet-qos packet)
+                 :retain (packet-retain packet)
+                 :dup (packet-dup packet)
+                 :id (packet-id packet)
+                 :properties (list* :topic-alias alias (packet-properties packet))))
+
+(defun aliased-octets (conn item)
+  "Encode ITEM for CONN, using a topic alias where the client accepts them.
+Writer thread only."
+  (let* ((packet (aliasable-packet item))
+         (topic (packet-topic packet))
+         (table (or (conn-outbound-aliases conn)
+                    (setf (conn-outbound-aliases conn)
+                          (make-alias-table (conn-topic-alias-maximum conn)))))
+         (known (alias-table-lookup table topic)))
+    (if known
+        ;; Alias alone, empty topic: always smaller than the full packet.
+        (encode-packet (publish-with-alias packet "" known))
+        ;; Assigning an alias adds 3 octets, which could take a packet that
+        ;; just fit past the client's maximum packet size (3.1.2.11.4); then
+        ;; send it in full and leave the table as it was.
+        (let* ((alias (alias-table-next-alias table))
+               (octets (encode-packet (publish-with-alias packet topic alias)))
+               (limit (conn-maximum-packet-size conn)))
+          (if (and limit (> (length octets) limit))
+              (aliasable-octets item)
+              (progn (alias-table-assign table topic alias)
+                     octets))))))
+
+(defun use-outbound-alias-p (conn topic)
+  "True if a PUBLISH on TOPIC to CONN should go through the alias table. A
+client that sent no Topic Alias Maximum, or 0, gets none (MQTT-3.1.2-27)."
+  (let ((broker (conn-broker conn)))
+    (and (plusp (conn-topic-alias-maximum conn))
+         (broker-outbound-topic-aliases broker)
+         (>= (length topic) (broker-outbound-topic-alias-minimum-length broker)))))
+
 (defparameter +close-grace+ 2
   "Seconds a connection being closed has to flush its queue. Its writer may be
 blocked on a client that has stopped reading; housekeeping then shuts the
@@ -439,7 +566,10 @@ connection down.")
           (transport-begin-close tr)
           (return-from writer-loop))
         (handler-case
-            (let ((octets (if (typep item 'packet) (encode-packet item) item)))
+            (let ((octets (etypecase item
+                            (packet (encode-packet item))
+                            (aliasable (aliased-octets conn item))
+                            (vector item))))
               (transport-send-octets tr octets)
               (let ((broker (conn-broker conn)))
                 (count-stat broker packets-sent)
@@ -481,8 +611,11 @@ connection down.")
 
 (defun send-delivery (conn delivery &key dup)
   "Encode and queue DELIVERY. Returns NIL if the packet exceeds the client's
-maximum packet size, in which case it is discarded (3.1.2.11.4)."
-  (let* ((octets (encode-packet (build-outgoing-publish delivery :dup dup)))
+maximum packet size, in which case it is discarded (3.1.2.11.4). The size is
+that of the packet in full: a topic alias, applied later by the writer, never
+makes it larger than that."
+  (let* ((packet (build-outgoing-publish delivery :dup dup))
+         (octets (encode-packet packet))
          (limit (conn-maximum-packet-size conn)))
     (if (and limit (> (length octets) limit))
         (progn
@@ -490,7 +623,9 @@ maximum packet size, in which case it is discarded (3.1.2.11.4)."
                      (length octets) (conn-client-id conn) limit)
           (count-stat (conn-broker conn) messages-dropped)
           nil)
-        (progn (conn-send conn octets)
+        (progn (conn-send conn (if (use-outbound-alias-p conn (packet-topic packet))
+                                   (make-aliasable packet octets)
+                                   octets))
                (count-stat (conn-broker conn) messages-sent)
                t))))
 
@@ -825,6 +960,7 @@ allows short bursts."
            (server-ka (broker-server-keep-alive broker))
            (keep-alive (or server-ka (connect-keep-alive p))))
       (setf (conn-receive-maximum conn) (getf props :receive-maximum 65535)
+            (conn-topic-alias-maximum conn) (getf props :topic-alias-maximum 0)
             (conn-maximum-packet-size conn) (getf props :maximum-packet-size)
             (conn-keep-alive conn) keep-alive
             (conn-initial-session-expiry conn) expiry)

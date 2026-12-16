@@ -301,6 +301,18 @@ dropped, so a subscriber that stops reading cannot exhaust the broker's
 memory. QoS 1/2 delivery is already bounded by the client's receive maximum
 and `:max-queued-messages`.
 
+When a client's CONNECT advertises a Topic Alias Maximum, the broker sends
+it topic aliases: the first PUBLISH on a topic assigns an alias and later ones
+carry only the alias and an empty topic name. When all of the client's
+aliases are in use, the least recently used one is reassigned. Aliases belong
+to one network connection, so a client that reconnects (even resuming its
+session) starts afresh and resent messages carry their full topic. Topics
+shorter than `:outbound-topic-alias-minimum-length` characters (default 4)
+are always sent in full, as is a message that only fits within the client's
+maximum packet size without the alias property. `:outbound-topic-aliases nil`
+turns this off. Our client accepts up to `:topic-alias-maximum` aliases
+(default 16; 0 to refuse them).
+
 Resource limits stop one client from exhausting the broker. All but
 `:max-topic-levels` are unlimited by default, so set them on a broker that
 untrusted clients can reach:
@@ -360,7 +372,9 @@ Supported:
   cancels the will.
 - **Message expiry:** applies to retained and queued messages.
 - **Flow control:** receive maximum in both directions.
-- **Client topic aliases:** inbound aliases from clients are honoured.
+- **Topic aliases:** inbound aliases from clients are honoured, and PUBLISH
+  packets to a client that advertised a Topic Alias Maximum use aliases
+  (`:outbound-topic-aliases`, see below).
 - **Limits and keep alive:** maximum packet size in both directions, maximum
   QoS, server keep alive and keep-alive enforcement.
 - **Authentication:** enhanced authentication and re-authentication
@@ -587,7 +601,7 @@ client.
 
 ## Tests
 
-`make test` runs 1006 checks:
+`make test` runs 1039 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.
