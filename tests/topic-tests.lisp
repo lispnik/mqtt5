@@ -67,6 +67,11 @@
       (is (equal '("c1" "c3" "c4") (ids "a/c")))
       (is (equal '() (ids "$SYS/a")))
       (is (= 1 (length (nth-value 1 (trie-match root "a/b")))))
+      ;; The nodes ordinary subscribers came from: one means no client
+      ;; can appear twice. Shared groups do not count.
+      (is (= 4 (nth-value 2 (trie-match root "a/b"))))
+      (is (= 1 (nth-value 2 (trie-match root "x"))))
+      (is (= 0 (nth-value 2 (trie-match root "$SYS/a"))))
       (is (trie-remove root "a/+" "c1"))
       (is (not (trie-remove root "a/+" "c1")))
       (is (equal '("c2" "c3" "c4") (ids "a/b")))
