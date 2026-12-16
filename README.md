@@ -412,11 +412,53 @@ opening handshake, either on any path (`t`) or only on the path given. With
 ```
 
 A client connects with `:websocket t` for the path `/mqtt`, or with a path
-string. The port then defaults to 80, or 443 with `:tls`:
+string. The port then defaults to 80, or 443 with `:tls`. `:url` is a
+shorthand for these settings. `:websocket-headers` adds headers to the
+handshake; ones that would inject a line break, or that the handshake sets
+itself, are refused:
 
 ```lisp
 (mqtt5:make-client :host "broker.example.com" :websocket t :tls t)  ; wss://broker.example.com/mqtt
+(mqtt5:make-client :url "wss://broker.example.com/mqtt?token=abc"
+                   :websocket-headers '(("Authorization" . "Bearer abc")))
 ```
+
+`:url` accepts `mqtt://`, `mqtts://`, `ws://` and `wss://` URLs with an
+optional `user:password@` (percent-decoded), port and, for WebSocket, a path
+(default `/mqtt`). IPv6 addresses go in brackets. Arguments given explicitly
+override the URL, so `:tls` can configure a `wss://` connection.
+
+On the broker, two listener options protect a WebSocket listener:
+
+- `:allowed-origins`, a list of origins or a function of the origin. Browsers
+  always send an `Origin` header, so this stops pages on other sites from
+  using a visitor's browser to reach the broker (cross-site WebSocket
+  hijacking). Other origins get 403. A request without `Origin` is not from a
+  browser and is allowed, so authenticate clients as well.
+- `:trust-proxy t`, for a listener behind a reverse proxy: the client's
+  address (`connection-peer-address`) is the last `X-Forwarded-For` entry, the
+  one the proxy added. Earlier entries come from the client and are ignored.
+  Set it only when the proxy is the only way to reach the listener.
+
+```lisp
+(:port 8080 :websocket "/mqtt"
+ :allowed-origins ("https://app.example.com") :trust-proxy t)
+```
+
+Hooks can read the handshake: `connection-websocket-target` is the path and
+query (`"/mqtt?token=abc"`), and `connection-websocket-header` gets a header by
+name, so `authenticate` can check a token or cookie:
+
+```lisp
+:authenticate (lambda (client-id username password)
+                (declare (ignore client-id username password))
+                (let ((auth (mqtt5:connection-websocket-header mqtt5:*connection*
+                                                               "Authorization")))
+                  (and auth (valid-bearer-token-p auth))))
+```
+
+`connection-websocket-headers` returns all of them. For a client that did not
+connect over WebSocket, all three return `nil`.
 
 Both ends offer and select the `mqtt` subprotocol. Packets travel in binary
 frames: a packet may span frames and a frame may carry several packets. Pings
@@ -428,7 +470,7 @@ unmasked frame, or that does not finish the handshake within
 
 ## Tests
 
-`make test` runs 810 checks:
+`make test` runs 844 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.

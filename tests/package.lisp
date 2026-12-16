@@ -17,7 +17,7 @@
                 #:broker-pending-count #:make-tls-socket-transport
                 #:transport-read-packet #:transport-send-packet #:transport-close
                 #:sha1 #:base64-encode #:websocket-accept-key #:read-http-head
-                #:websocket-stream)
+                #:websocket-stream #:parse-mqtt-url)
   (:export #:run-tests))
 
 (in-package #:mqtt5/tests)

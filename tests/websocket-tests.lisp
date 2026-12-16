@@ -32,7 +32,7 @@
 ;;; Raw WebSocket access, for frames and handshakes our client never sends.
 
 (defun ws-raw-handshake (stream &key (path "/mqtt") (protocol "mqtt") (version "13")
-                                  (key "dGhlIHNhbXBsZSBub25jZQ=="))
+                                  (key "dGhlIHNhbXBsZSBub25jZQ==") headers)
   "Send an opening handshake; return the response's status line and headers."
   (let ((text (with-output-to-string (s)
                 (format s "GET ~a HTTP/1.1~c~cHost: localhost~c~c" path
@@ -43,6 +43,8 @@
                 (format s "Sec-WebSocket-Version: ~a~c~c" version #\Return #\Linefeed)
                 (when protocol
                   (format s "Sec-WebSocket-Protocol: ~a~c~c" protocol #\Return #\Linefeed))
+                (loop for (name . value) in headers
+                      do (format s "~a: ~a~c~c" name value #\Return #\Linefeed))
                 (format s "~c~c" #\Return #\Linefeed))))
     (raw-send stream (ascii text))
     (read-http-head stream)))
@@ -81,10 +83,15 @@
   (multiple-value-bind (opcode payload) (ws-raw-read-frame stream)
     (if (eql opcode 2) (decode-packet-octets payload) opcode)))
 
-(defmacro with-ws-broker ((&rest args) &body body)
-  "WITH-TEST-BROKER with a WebSocket listener at /mqtt."
-  (let ((b (gensym "BROKER")))
-    `(with-broker (,b :listeners '((:host "127.0.0.1" :port 0 :websocket "/mqtt")) ,@args)
+(defmacro with-ws-broker ((&rest args &key listener-options &allow-other-keys) &body body)
+  "WITH-TEST-BROKER with a WebSocket listener at /mqtt. LISTENER-OPTIONS (a
+form) are added to the listener's plist; the other ARGS go to the broker."
+  (let ((b (gensym "BROKER"))
+        (broker-args (loop for (k v) on args by #'cddr
+                           unless (eq k :listener-options) append (list k v))))
+    `(with-broker (,b :listeners (list (list* :host "127.0.0.1" :port 0 :websocket "/mqtt"
+                                              ,listener-options))
+                      ,@broker-args)
        (let ((*port* (broker-listener-port ,b))
              (*broker* ,b))
          ,@body))))
@@ -251,3 +258,81 @@
           (uiop:run-program (list "mosquitto_pub" "-V" "5" "--ws" "-h" "127.0.0.1" "-p" port
                                   "-t" "ws/x" "-q" "1" "-m" "over websocket"))
           (is (equal '("over websocket") (process-output-lines proc)))))))
+
+;;; Security and the opening handshake as seen by hooks
+
+(test websocket-origin-check
+  (dolist (allowed (list '("https://app.example.com")
+                         (lambda (origin) (string-equal origin "https://app.example.com"))))
+    (with-ws-broker (:listener-options (list :allowed-origins allowed))
+      (flet ((status (&rest headers)
+               (with-raw-connection (s)
+                 (subseq (ws-raw-handshake s :headers headers) 0 12))))
+        (is (equal "HTTP/1.1 101" (status '("Origin" . "https://app.example.com"))))
+        (is (equal "HTTP/1.1 101" (status '("Origin" . "HTTPS://APP.EXAMPLE.COM")))
+            "origins compare without regard to case")
+        (is (equal "HTTP/1.1 403" (status '("Origin" . "https://evil.example"))))
+        (is (equal "HTTP/1.1 101" (status)) "not a browser: no Origin header")))))
+
+(test hooks-see-websocket-handshake
+  (let ((seen '()))
+    (with-broker (b :listeners '((:host "127.0.0.1" :port 0 :websocket t)
+                                 (:host "127.0.0.1" :port 0))
+                    :authenticate (lambda (id user pass)
+                                    (declare (ignore user pass))
+                                    (push (list id (connection-websocket-target *connection*)
+                                                (connection-websocket-header *connection*
+                                                                             "Authorization"))
+                                          seen)
+                                    t))
+      (let ((ws (make-client :url (format nil "ws://127.0.0.1:~d/mqtt?token=abc"
+                                          (broker-listener-port b 0))
+                             :websocket-headers '(("Authorization" . "Bearer xyz"))
+                             :client-id "browser"))
+            (tcp (make-client :host "127.0.0.1" :port (broker-listener-port b 1)
+                              :client-id "plain")))
+        (connect ws) (connect tcp)
+        (disconnect ws) (disconnect tcp)))
+    (is (equal '(("browser" "/mqtt?token=abc" "Bearer xyz") ("plain" nil nil))
+               (reverse seen)))))
+
+(test websocket-trust-proxy
+  (flet ((peer (trust)
+           (with-ws-broker (:listener-options (list :trust-proxy trust))
+             (with-raw-connection (s)
+               (ws-raw-handshake s :headers '(("X-Forwarded-For" . "6.6.6.6, 203.0.113.7")))
+               (ws-raw-frame s 2 (encode-packet (make-instance 'connect-packet :client-id "p")))
+               (ws-read-packet s)
+               (let ((conn (first (broker-clients *broker*))))
+                 (list (connection-peer-address conn) (connection-peer-port conn)))))))
+    (is (equal '("203.0.113.7" nil) (peer t))
+        "the entry the proxy added, not one the client sent")
+    (destructuring-bind (address port) (peer nil)
+      (is (equal "127.0.0.1" address) "untrusted: the socket's peer")
+      (is (integerp port)))))
+
+(test client-urls
+  (is (equal '(:host "h") (parse-mqtt-url "mqtt://h")))
+  (is (equal '(:tls t :port 8883 :host "h") (parse-mqtt-url "mqtts://h:8883")))
+  (is (equal '(:websocket "/mqtt" :host "h") (parse-mqtt-url "ws://h")))
+  (is (equal '(:websocket "/a/b?x=1" :tls t :host "h") (parse-mqtt-url "wss://h/a/b?x=1")))
+  (is (equal '(:websocket "/mqtt" :port 9001 :host "::1") (parse-mqtt-url "ws://[::1]:9001")))
+  (is (equal '(:password "p@ss:w" :username "me" :host "h")
+             (parse-mqtt-url "mqtt://me:p%40ss%3Aw@h")))
+  (dolist (bad '("h:1883" "http://h" "mqtt://" "mqtt://h:0" "mqtt://h:x" "mqtt://h/path"
+                 "ws://[::1"))
+    (signals mqtt-error (parse-mqtt-url bad) "~s" bad))
+  ;; Explicit arguments win over the URL.
+  (let ((c (make-client :url "mqtts://h:1/" :port 2 :tls nil)))
+    (is (equal "h" (mqtt5::client-host c)))
+    (is (= 2 (client-effective-port c)))
+    (is (null (mqtt5::client-tls c))))
+  (is (= 443 (client-effective-port (make-client :url "wss://h")))))
+
+(test websocket-header-checks
+  (dolist (headers (list (list (cons "X-Bad" (format nil "a~c~cInjected: yes" #\Return #\Linefeed)))
+                        (list (cons "X-Bad" (format nil "a~%b")))
+                        '(("Bad Name" . "v"))
+                        '(("Host" . "elsewhere"))
+                        '(("sec-websocket-protocol" . "other"))))
+    (signals mqtt-error (make-client :websocket t :websocket-headers headers) "~s" headers)))
