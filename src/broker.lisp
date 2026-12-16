@@ -67,9 +67,11 @@ broker lock, by connection threads, so they are words updated atomically."
                         (broker-counters ,broker))
                        ,n))
 
-(defstruct (local-subscription (:constructor make-local-subscription (filter function)))
-  "An in-process subscriber made by BROKER-SUBSCRIBE."
-  filter function)
+(defstruct (local-subscription (:constructor make-local-subscription
+                                  (filter function &optional no-local)))
+  "An in-process subscriber made by BROKER-SUBSCRIBE. NO-LOCAL, if set, is an
+origin whose messages it does not receive (a bridge's, see bridge.lisp)."
+  filter function no-local)
 
 (defstruct (session (:constructor make-session (client-id)))
   client-id
@@ -165,7 +167,9 @@ broker lock, by connection threads, so they are words updated atomically."
    (on-store-error :initarg :on-store-error :reader broker-on-store-error)
    (next-message-id :initform 0 :accessor broker-next-message-id)
    (next-delivery-id :initform 0 :accessor broker-next-delivery-id)
-   (stop-publishes-wills :initform t :accessor broker-stop-publishes-wills))
+   (stop-publishes-wills :initform t :accessor broker-stop-publishes-wills)
+   ;; Bridges to other brokers (bridge.lisp), started and stopped with the broker.
+   (bridges :initarg :bridges :accessor broker-bridge-list))
   (:default-initargs
    :listeners '((:port 1883))
    :receive-maximum 65535
@@ -203,7 +207,8 @@ broker lock, by connection threads, so they are words updated atomically."
    :write-timeout 30
    :sys-interval nil
    :store nil
-   :on-store-error nil))
+   :on-store-error nil
+   :bridges nil))
 
 (defun make-broker (&rest initargs &key listeners receive-maximum maximum-qos
                                         retain-available maximum-packet-size
@@ -221,7 +226,7 @@ broker lock, by connection threads, so they are words updated atomically."
                                         max-subscriptions max-retained-messages
                                         max-topic-levels max-publish-rate
                                         max-pending-connections write-timeout sys-interval
-                                        store on-store-error redirect redirect-permanent)
+                                        store on-store-error redirect redirect-permanent bridges)
   "Create a broker. START-BROKER opens its listeners.
 
 LISTENERS   List of listener plists: (:port P [:host H] [:tls TLS-OPTIONS]
@@ -279,6 +284,9 @@ REDIRECT    A Server Reference (4.11), such as \"other.example.com:1883\":
             can be changed with SETF of BROKER-REDIRECT and
             BROKER-REDIRECT-PERMANENT; BROKER-REDIRECT-CLIENTS moves the
             clients already connected.
+BRIDGES     Bridges to other brokers: bridges from MAKE-BRIDGE, or lists of
+            MAKE-BRIDGE arguments. They connect when the broker starts and
+            disconnect when it stops; see MAKE-BRIDGE.
 
 Resource limits (NIL means unlimited). A client that would exceed one gets
 reason code 0x97 (Quota exceeded): in CONNACK, SUBACK, or PUBACK/PUBREC; a
@@ -338,7 +346,10 @@ they may call the broker API; errors they signal are logged."
                    max-publish-rate max-pending-connections write-timeout sys-interval
                    store on-store-error redirect-permanent))
   (check-type redirect (or null string))
-  (apply #'make-instance 'broker initargs))
+  (let ((broker (apply #'make-instance 'broker initargs)))
+    (setf (broker-bridge-list broker) (mapcar #'ensure-bridge bridges))
+    (check-bridge-names (broker-bridge-list broker))
+    broker))
 
 (defmacro with-broker-lock ((broker) &body body)
   `(bt:with-recursive-lock-held ((broker-lock ,broker)) ,@body))
@@ -767,7 +778,8 @@ subscriptions it went to. Broker lock held."
                                            (list (gethash cid group)))))))))
     ;; In-process subscribers, called on the broker's local delivery thread.
     (dolist (ls (broker-local-subscriptions broker))
-      (when (topic-matches-p (local-subscription-filter ls) topic)
+      (when (and (topic-matches-p (local-subscription-filter ls) topic)
+                 (not (and origin (equal origin (local-subscription-no-local ls)))))
         (incf count)
         (mailbox-put (broker-local-mailbox broker)
                      (cons ls (stored-message-message stored)))))
@@ -1832,7 +1844,8 @@ broker with a store first loads its state from it."
     (push (spawn "mqtt5 broker housekeeping" (lambda () (housekeeping-loop broker)))
           (broker-threads broker))
     (push (spawn "mqtt5 broker local delivery" (lambda () (local-delivery-loop broker)))
-          (broker-threads broker)))
+          (broker-threads broker))
+    (start-bridges broker))
   broker)
 
 (defun local-delivery-loop (broker)
@@ -1853,6 +1866,8 @@ listeners. With PUBLISH-WILLS true the wills of the clients connected are
 published now; the default for a broker with a store is to keep them, as a
 crash would, so they are published after a restart unless the clients
 reconnect within their will delay."
+  ;; Bridges first, outside the broker lock: their threads take it.
+  (stop-bridges broker)
   (let ((conns '()))
     (with-broker-lock (broker)
       (setf (broker-running broker) nil

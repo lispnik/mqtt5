@@ -29,7 +29,8 @@
                (:file "client")
                (:file "client-persistence")
                (:file "broker")
-               (:file "persistence"))
+               (:file "persistence")
+               (:file "bridge"))
   :in-order-to ((test-op (test-op "mqtt5/tests"))))
 
 (asdf:defsystem "mqtt5/cl+ssl"
@@ -65,7 +66,8 @@
                (:file "interop-tests")
                (:file "websocket-tests")
                (:file "persistence-tests")
-               (:file "redirect-tests"))
+               (:file "redirect-tests")
+               (:file "bridge-tests"))
   :perform (test-op (o c)
              (unless (uiop:symbol-call :mqtt5/tests :run-tests)
                (error "mqtt5 tests failed"))))

@@ -457,8 +457,6 @@ yourself, two restarts are available:
 `valid-reason-code-p` tells whether a packet kind (`:puback`, `:suback`, ...)
 may carry a code.
 
-There is no bridging.
-
 ### Listeners at run time
 
 A running broker's listeners can change without a restart. `broker-listeners`
@@ -586,6 +584,89 @@ when it returns, and can be overridden for one that writes in the background:
 | `store-compact-wanted-p` | `nil`. True asks for a `store-replace` with a snapshot |
 | `store-failed` | `nil`. The condition the store failed with |
 
+### Bridging
+
+A bridge connects the broker to another broker, as a client, and forwards
+messages between them, like a mosquitto bridge:
+
+```lisp
+(mqtt5:make-broker
+ :bridges (list (list "hq"                        ; the bridge's name
+                      :url "mqtts://hq.example.com"
+                      :username "site1" :password "secret"
+                      :topics '(("sensors/#" :direction :out :qos 1 :remote-prefix "site1/")
+                                ("commands/#" :direction :in :qos 1 :remote-prefix "site1/")
+                                ("chat/#" :direction :both)))))
+```
+
+`:bridges` takes bridges from `make-bridge`, or lists of its arguments.
+`(make-bridge name &key ...)` accepts the connection arguments of
+`make-client` (`:host`, `:port`, `:url`, `:tls`, `:websocket`,
+`:websocket-headers`, `:username`, `:password`, `:keep-alive`,
+`:connect-timeout`, `:reconnect-delay`, `:max-reconnect-delay`), plus:
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `:client-id` | `"<host name>.<name>"` | The bridge's client identifier at the remote broker |
+| `:clean-start`, `:session-expiry-interval` | `nil`, 3600 | The bridge resumes its session at the remote broker |
+| `:session-store` | a new memory store | Holds QoS 1/2 messages until the remote broker acknowledges them; pass a `make-file-store` to keep them across a restart of this process too |
+| `:topics` | none | The forwarding rules, below |
+| `:max-queued-messages` | 10000 | Local messages waiting for the bridge's client (while the first connection is made, say); newer ones are dropped beyond it |
+| `:client-options` | none | More `make-client` arguments, such as `:user-properties` |
+
+A rule is a pattern, or `(pattern &key (direction :out) (qos 0) local-prefix
+remote-prefix)`, with mosquitto's `topic pattern direction qos local-prefix
+remote-prefix` meaning: locally the rule covers `local-prefix` + pattern,
+remotely `remote-prefix` + pattern, and a forwarded message has the one prefix
+replaced by the other. `:out` forwards local messages to the remote broker,
+`:in` remote messages to this one, `:both` both. With an empty pattern the
+prefixes are full topic names, which renames a single topic. A message matching
+several rules is forwarded once, by the first.
+
+- **QoS:** a message is forwarded at the lower of the rule's QoS and its own.
+  Outgoing QoS 1/2 messages go through the bridge's session store, so a remote
+  outage loses none of them: the client keeps them and sends them when it
+  reconnects. A message from the remote broker is acknowledged after it has
+  been published locally (and, with a broker store, made durable).
+- **Loops:** remote subscriptions use No Local, so what the bridge publishes is
+  not sent back to it, and messages that came in over a bridge are never sent
+  back out over the same bridge. They do go out over the broker's other
+  bridges.
+- **Retained messages:** remote subscriptions use Retain As Published and ask
+  for the remote broker's retained messages, so retained state, deletions
+  included, propagates in both directions. When it starts, a bridge also
+  forwards the local retained messages its `:out` rules match.
+- **Properties:** user properties, content type, payload format indicator,
+  response topic and correlation data are passed on unchanged (the response
+  topic is not remapped). The message expiry interval is passed on, reduced by
+  the time the message waited in the bridge's queue (for a retained message,
+  since it was published), but not by time spent queued in the client during
+  an outage. Topic aliases and
+  subscription identifiers belong to one connection and are dropped.
+- **Hooks:** the bridge is trusted. Messages from the remote broker are
+  published as `broker-publish` publishes them: `authorize-publish` and
+  `on-publish` are not called, and the local subscriptions of `:out` rules are
+  not checked by `authorize-subscribe`. What the bridge may do at the remote
+  broker is that broker's decision.
+
+Bridges start with `start-broker`, in the background: a remote broker that is
+down only delays the connection, which the bridge retries with exponential
+backoff, as it does after a lost connection. `stop-broker` stops them first,
+discarding local messages not yet handed to the bridge's client. After a
+reconnection without a session at the remote broker, the bridge subscribes
+again.
+
+| Function | Does |
+| --- | --- |
+| `(broker-add-bridge broker bridge)` | Add a bridge (or a list of `make-bridge` arguments), starting it if the broker is running |
+| `(broker-remove-bridge broker bridge-or-name)` | Stop and remove a bridge; true if it was there |
+| `(broker-bridges broker)`, `(broker-bridge broker name)` | The bridges; one by name |
+| `(bridge-state bridge)` | `:stopped`, `:connecting` (not connected yet), `:connected` or `:reconnecting` |
+| `(bridge-status bridge)` | A plist: `:name`, `:state`, `:address`, `:client-id`, `:connects`, `:connected-at` (a universal time), `:last-error`, `:messages-out`, `:messages-in`, `:messages-dropped`, `:queued` |
+
+The bridge logs its connections and disconnections through
+`*log-function*`.
+
 ## Logging
 
 The client and broker are silent unless `mqtt5:*log-function*` is set to a
@@ -711,6 +792,9 @@ client.
 - **WebSocket:** the handshake and framing rules, ws and wss with both TLS
   backends, and frames arriving in short reads.
 - **Interoperability:** with Eclipse Mosquitto, over TCP, TLS and WebSocket.
+- **Bridging:** two brokers bridged in each direction, prefix remapping, no
+  loops with `:both`, retained state, QoS 1 messages kept while the remote
+  broker restarts, and a bridge to mosquitto.
 - **Persistence:** restarts with both stores, all sync modes and a custom
   store, torn logs, compaction, and a broker process killed with `kill -9`
   while clients publish. Client session stores are tested against a scripted

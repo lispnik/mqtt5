@@ -15,7 +15,7 @@ ocicl install usocket bordeaux-threads cl+ssl pure-tls fiveam
 # Whole suite; exits non-zero on failure
 make test
 
-# One suite: codec, topics, broker, client, tls, interop, websocket, persistence (all children of the root suite mqtt5)
+# One suite: codec, topics, broker, client, tls, interop, websocket, persistence, bridge (all children of the root suite mqtt5)
 sbcl --non-interactive --eval '(asdf:load-system "mqtt5/tests")' \
      --eval '(uiop:quit (if (fiveam:run! (quote mqtt5/tests::codec)) 0 1))'
 
@@ -54,6 +54,7 @@ Layers, bottom up:
 - **`websocket`**: MQTT over WebSocket. After the opening handshake, `websocket-upgrade` replaces the transport's stream with a `websocket-stream` (a Gray stream) over the TCP or TLS stream, so the IO mode is unchanged; `transport-base-stream` keeps the stream underneath (the TLS backends need it for peer certificates). Its `listen` is true only when data-frame payload is waiting, and the reader answers pings itself under the stream's write lock (taken after the transport's send lock). Closing goes through `transport-begin-close`, which sends a Close frame and leaves the transport open so the reader sees the peer's answer. On other transports it is just `transport-shutdown`. After the Close goes out, incoming data frames are discarded and outgoing ones are refused. SHA-1 and base64 are implemented here to keep the core free of dependencies.
 - **`client`** and **`broker`**: independent of each other; both are built on the codec and transport only.
 - **`store`**, **`persistence`** and **`client-persistence`**: state across restarts. `store` holds opaque records and knows nothing about MQTT: the exported `store` protocol (four required generic functions, the rest defaulted), `file-store` (snapshot plus append-only log, CRC per record, its own writer thread for group commit; fsync and flock are called through `sb-alien`), `memory-store`, and the record encoding helpers. `persistence` encodes the broker's records and has the `persist-*` functions `broker.lisp` calls at every mutation, plus loading and snapshots. `client-persistence` does the same for a client's `:session-store`.
+- **`bridge`**: broker bridges. A bridge is a `client` running inside the broker with auto-reconnect and a session store, plus a supervisor thread (first connection, and again if the client gives up) and a forwarder thread (local messages to the remote broker). Local messages reach it through in-process subscriptions (`local-subscription` with a `no-local` origin); remote messages are published locally with `publish-stored` and the origin `$bridge/<name>`, which the bridge's own local subscriptions skip, so nothing loops back. `start-broker` and `stop-broker` call `start-bridges` and `stop-bridges`. The bridge lock is a leaf: never take the broker or client lock while holding it.
 
 ### Transport and TLS backends
 
