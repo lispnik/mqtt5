@@ -24,6 +24,10 @@
 ;;;;   trie         BENCH_SUBSCRIPTIONS subscriptions (with wildcards) in the
 ;;;;                subscription trie: insert and match rates
 ;;;;   store        QoS 1 fan-in with a file store (fsync per group commit)
+;;;;   route        the work one PUBLISH does under the broker lock (routing,
+;;;;                queueing, encoding) for 1 and BENCH_SUBSCRIBERS
+;;;;                subscribers, in one thread without sockets, timed by
+;;;;                thread CPU time so that it is steady on a busy machine
 ;;;;
 ;;;; Other settings: BENCH_SECONDS (per throughput run, default 2),
 ;;;; BENCH_PAYLOAD (bytes, at least 16; default 64), BENCH_WINDOW (messages
@@ -76,6 +80,12 @@
 (defun micros ()
   ;; INTERNAL-TIME-UNITS-PER-SECOND is 1000000 on 64-bit SBCL.
   (get-internal-real-time))
+
+(defun thread-cpu-micros ()
+  "CPU time used by the calling thread."
+  (multiple-value-bind (sec nsec)
+      (sb-unix:clock-gettime #+darwin 16 #+linux 3) ; CLOCK_THREAD_CPUTIME_ID
+    (+ (* sec 1000000) (floor nsec 1000))))
 
 (defun percentile (sorted p)
   (if (zerop (length sorted))
@@ -134,6 +144,14 @@ RSS counts memory compressed or swapped out under pressure; elsewhere RSS."
 (defun connection-capacity ()
   (let ((limit (open-files-limit)))
     (floor (- (if *descriptor-ceiling* (min limit *descriptor-ceiling*) limit) 64) 2)))
+
+;;; The broker's flushes: every write to a client goes through one call of
+;;; CALL-WITH-TRANSPORT-SEND, which ends with FINISH-OUTPUT.
+(defvar *broker-flushes* (list 0))
+(sb-int:encapsulate 'mqtt5::call-with-transport-send 'bench-count
+                    (lambda (fn transport body)
+                      (sb-ext:atomic-incf (car *broker-flushes*))
+                      (funcall fn transport body)))
 
 (defun report (name &rest fields)
   (format t "~&~32a~{ ~a~}~%" name fields)
@@ -331,6 +349,7 @@ publishers, publish for *SECONDS* seconds, and report."
            (let* ((start (micros))
                   (cpu0 (get-internal-run-time))
                   (consed0 (sb-ext:get-bytes-consed))
+                  (flushes0 (car *broker-flushes*))
                   (deadline (+ start (* *seconds* 1000000)))
                   (threads
                     (loop for sock in pubs
@@ -354,6 +373,7 @@ publishers, publish for *SECONDS* seconds, and report."
                (let* ((received (reduce #'+ sinks :key #'sink-received))
                       (cpu (- (get-internal-run-time) cpu0))
                       (consed (- (sb-ext:get-bytes-consed) consed0))
+                      (flushes (- (car *broker-flushes*) flushes0))
                       (end (max (reduce #'max sinks :key #'sink-last-at) (1+ start)))
                       (rate (/ received (/ (- end start) 1000000.0))))
                  (multiple-value-bind (p50 p99)
@@ -364,6 +384,7 @@ publishers, publish for *SECONDS* seconds, and report."
                            (format nil "p99 ~7,2f ms" (/ p99 1000.0))
                            (format nil "~5,1f us/msg" (/ cpu (max received 1)))
                            (format nil "~6,0f B/msg" (/ consed (max received 1)))
+                           (format nil "~4,2f flushes/msg" (/ flushes (max received 1)))
                            (format nil "(~d delivered~:[~;, ~:*~d lost~])"
                                    received
                                    (and (/= received expected) (- expected received)))))))))
@@ -485,11 +506,69 @@ publishers, publish for *SECONDS* seconds, and report."
                                                   (max count 1)))
                     (format nil "insert ~,0f/s" (/ n (max insert-s 1e-6))))))))))
 
+(defun fake-subscriber (broker client-id filter qos &key identifier)
+  "A connected session subscribed to FILTER whose packets collect in its
+connection's outbox: what ROUTE-MESSAGE sees, without threads or sockets."
+  (let ((session (mqtt5::make-session client-id))
+        (conn (make-instance 'mqtt5::broker-connection :broker broker :transport nil
+                                                       :connect-deadline 0))
+        (entry (mqtt5::make-sub-entry (mqtt5:make-subscription filter :qos qos)
+                                      filter nil identifier)))
+    (setf (mqtt5::conn-state conn) :connected
+          (mqtt5::conn-session conn) session
+          (mqtt5::conn-client-id conn) client-id
+          (mqtt5::session-connection session) conn
+          (gethash client-id (mqtt5::broker-sessions broker)) session
+          (gethash filter (mqtt5::session-subscriptions session)) entry)
+    (mqtt5::trie-insert (mqtt5::broker-trie broker) filter client-id entry)
+    session))
+
+(defun route-run (subscribers qos)
+  (let* ((broker (mqtt5:make-broker))
+         (sessions (loop for i below subscribers
+                         collect (fake-subscriber broker (format nil "sub~d" i)
+                                                  "bench/#" qos)))
+         (payload (make-array *payload* :element-type '(unsigned-byte 8)
+                                        :initial-element 120))
+         (count 0)
+         (deadline (+ (micros) (* (max 1 (floor *seconds* 2)) 1000000)))
+         (consed0 (sb-ext:get-bytes-consed))
+         (cpu0 (thread-cpu-micros))
+         (drain 0))
+    (loop while (< (micros) deadline)
+          do (mqtt5::with-broker-lock (broker)
+               (mqtt5::publish-stored
+                broker
+                (mqtt5::make-stored-message
+                 (mqtt5:make-message :topic "bench/1/data" :payload payload :qos qos)
+                 :origin "pub")))
+             (incf count)
+             ;; Empty the outboxes and acknowledge, outside the timing as
+             ;; far as possible: a writer thread and PUBACKs would.
+             (let ((t0 (thread-cpu-micros)))
+               (dolist (s sessions)
+                 (mqtt5::mailbox-drain (mqtt5::conn-outbox (mqtt5::session-connection s)))
+                 (clrhash (mqtt5::session-inflight s)))
+               (incf drain (- (thread-cpu-micros) t0))))
+    (let ((cpu (- (thread-cpu-micros) cpu0 drain)))
+      (report (format nil "route 1->~d QoS ~d" subscribers qos)
+              (format nil "~8,2f us/publish" (/ cpu (max count 1)))
+              (format nil "~6,2f us/delivery" (/ cpu (max 1 (* count subscribers))))
+              (format nil "~7,0f B/publish" (/ (- (sb-ext:get-bytes-consed) consed0)
+                                               (max count 1)))))))
+
+(defun scenario-route ()
+  (route-run 1 0)
+  (route-run 1 1)
+  (route-run *subscribers* 0)
+  (route-run *subscribers* 1))
+
 (defparameter *scenarios*
   ;; Connections first, while the heap is small, so its memory figures are
   ;; least disturbed by garbage from the others.
   '((:connections . scenario-connections)
     (:trie . scenario-trie)
+    (:route . scenario-route)
     (:fan-in . scenario-fan-in)
     (:fan-out . scenario-fan-out)
     (:store . scenario-store)))
