@@ -20,7 +20,8 @@
 ;;;; or a valid CONNECT followed by valid and fuzzed packets, then a PINGREQ.
 ;;;; The broker must close the connection or answer, log no error that is not
 ;;;; an MQTT-ERROR, stay able to serve a fresh client, and keep a subscriber
-;;;; to # connected throughout.
+;;;; to # connected throughout. The broker records its state in a memory
+;;;; store, and loading the store must reproduce that state at the end.
 ;;;;
 ;;;; Exits non-zero if anything is found. Print the seed and rerun with
 ;;;; FUZZ_SEED to reproduce.
@@ -329,8 +330,10 @@ neither closed the connection nor answered although they were complete frames."
 (defun run-broker-sessions ()
   (let ((hangs '())
         (watcher-lost nil)
-        (healthy t))
-    (with-test-broker ()
+        (healthy t)
+        (store (make-memory-store))
+        (store-mismatch nil))
+    (with-test-broker (:store store)
       ;; Sees whatever the fuzzed publishers get through, so the broker's
       ;; re-encoding of fuzzed input is exercised too.
       (with-test-client (watcher :client-id "watcher"
@@ -353,7 +356,16 @@ neither closed the connection nor answered although they were complete frames."
         (receive-all watcher :timeout 1 :max 100000)
         (unless (broker-healthy-p) (setf healthy nil))
         (unless (connectedp watcher)
-          (setf watcher-lost (or watcher-lost t)))))
+          (setf watcher-lost (or watcher-lost t)))
+        (multiple-value-bind (live records refs)
+            (with-broker-lock (*broker*)
+              (values (dump-state *broker*) (mqtt5::memory-store-records store)
+                      (reference-errors *broker*)))
+          (let ((fresh (make-broker)))
+            (with-broker-lock (fresh)
+              (load-broker-state fresh records)
+              (unless (and (null refs) (equal live (dump-state fresh)))
+                (setf store-mismatch (list :refs refs))))))))
     (let ((seen (make-hash-table :test 'equal)))
       (dolist (e *broker-errors*)
         (let ((key (subseq e 0 (min 100 (length e)))))
@@ -364,9 +376,13 @@ neither closed the connection nor answered although they were complete frames."
       (format t "~&FINDING the subscriber to # was disconnected: ~a~%" watcher-lost))
     (unless healthy
       (format t "~&FINDING the broker failed a health check~%"))
+    (when store-mismatch
+      (format t "~&FINDING the store does not reproduce the broker's state: ~s~%"
+              store-mismatch))
     (format t "~&broker: ~d error(s), ~d hang(s), healthy ~a, subscriber connected ~a~%"
             (length *broker-errors*) (length hangs) healthy (not watcher-lost))
-    (+ (length *broker-errors*) (length hangs) (if healthy 0 1) (if watcher-lost 1 0))))
+    (+ (length *broker-errors*) (length hangs) (if healthy 0 1) (if watcher-lost 1 0)
+       (if store-mismatch 1 0))))
 
 (let ((findings (+ (run-codec) (run-broker))))
   (format t "~&fuzz: ~:[no findings~;~:*~d finding(s); reproduce with FUZZ_SEED=~d~]~%"

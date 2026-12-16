@@ -12,7 +12,9 @@
 ;;;; guarded by a single broker lock. Packets for a client are queued to its
 ;;;; writer thread, so a slow subscriber never blocks a publisher.
 ;;;;
-;;;; Sessions and retained messages are held in memory.
+;;;; Sessions and retained messages are held in memory and, with a store
+;;;; (see persistence.lisp), recorded as they change so they survive a
+;;;; restart.
 
 (in-package #:mqtt5)
 
@@ -23,7 +25,9 @@
                                (message &key expires-at origin)))
   message          ; MESSAGE
   expires-at       ; monotonic seconds, or NIL
-  origin)          ; publishing client id, for No Local
+  origin           ; publishing client id, for No Local
+  (id nil)         ; record id in the store while anything stored refers to it
+  (refs 0))        ; stored references: deliveries, retained, wills
 
 (defstruct (sub-entry (:constructor make-sub-entry
                           (subscription filter share-name identifier)))
@@ -36,7 +40,8 @@
   stored qos retain sub-ids
   packet-id
   (state :publish)                    ; :publish (awaiting PUBACK/PUBREC) or :pubrel
-  (seq 0))
+  (seq 0)
+  (id nil))                           ; record id in the store, if recorded
 
 (defstruct (counters (:constructor make-counters))
   "Cumulative broker statistics (BROKER-STATS). Some are counted outside the
@@ -79,7 +84,13 @@ broker lock, by connection threads, so they are words updated atomically."
   (inbound-qos2 (make-hash-table))               ; packet ids awaiting PUBREL
   will                                           ; STORED-MESSAGE
   (will-delay 0)
-  will-at)                                       ; when a pending will is due
+  will-at                                        ; when a pending will is due
+  ;; Persistence: whether the store has a record of the session, the will
+  ;; that record refers to, and whether the session has ended (so a
+  ;; connection still running on it records nothing more).
+  (logged nil)
+  (logged-will nil)
+  (ended nil))
 
 (defclass broker ()
   ((listener-specs :initarg :listeners :reader broker-listener-specs)
@@ -139,7 +150,13 @@ broker lock, by connection threads, so they are words updated atomically."
    (counters :initform (make-counters) :reader broker-counters)
    (started-at :initform nil :accessor broker-started-at)
    (sys-interval :initarg :sys-interval :reader broker-sys-interval)
-   (sys-published-at :initform 0 :accessor broker-sys-published-at))
+   (sys-published-at :initform 0 :accessor broker-sys-published-at)
+   ;; Persistence.
+   (store :initarg :store :reader broker-store)
+   (on-store-error :initarg :on-store-error :reader broker-on-store-error)
+   (next-message-id :initform 0 :accessor broker-next-message-id)
+   (next-delivery-id :initform 0 :accessor broker-next-delivery-id)
+   (stop-publishes-wills :initform t :accessor broker-stop-publishes-wills))
   (:default-initargs
    :listeners '((:port 1883))
    :receive-maximum 65535
@@ -171,7 +188,9 @@ broker lock, by connection threads, so they are words updated atomically."
    :max-publish-rate nil
    :max-pending-connections 1000
    :write-timeout 30
-   :sys-interval nil))
+   :sys-interval nil
+   :store nil
+   :on-store-error nil))
 
 (defun make-broker (&rest initargs &key listeners receive-maximum maximum-qos
                                         retain-available maximum-packet-size
@@ -186,7 +205,8 @@ broker lock, by connection threads, so they are words updated atomically."
                                         on-disconnect on-publish max-connections max-sessions
                                         max-subscriptions max-retained-messages
                                         max-topic-levels max-publish-rate
-                                        max-pending-connections write-timeout sys-interval)
+                                        max-pending-connections write-timeout sys-interval
+                                        store on-store-error)
   "Create a broker. START-BROKER opens its listeners.
 
 LISTENERS   List of listener plists: (:port P [:host H] [:tls TLS-OPTIONS]
@@ -220,6 +240,16 @@ MAX-PENDING-CONNECTIONS  Accepted connections still in TLS or CONNECT (default
 WRITE-TIMEOUT  Seconds a send to a client may make no progress before the
             connection is closed (default 30; NIL waits forever). A client
             that stops reading would otherwise hold its connection open.
+STORE       Where to keep state across restarts: a store from
+            MAKE-FILE-STORE or MAKE-MEMORY-STORE, or NIL (the default) to keep
+            everything in memory only. START-BROKER loads it. Sessions with a
+            session expiry interval, their subscriptions and QoS 1/2 messages,
+            wills, and retained messages (except $SYS ones) are kept. Nothing
+            is sent to a client until the state behind it is durable, so a
+            PUBACK or PUBREC means the message survives a crash.
+ON-STORE-ERROR  (lambda (condition)) when the store fails, for example when
+            the disk fills. The broker then keeps running from memory but
+            refuses QoS 1/2 PUBLISHes with 0x80 (Unspecified error).
 
 Resource limits (NIL means unlimited). A client that would exceed one gets
 reason code 0x97 (Quota exceeded): in CONNACK, SUBACK, or PUBACK/PUBREC; a
@@ -261,7 +291,8 @@ they may call the broker API; errors they signal are logged."
                    enhanced-authenticate authorize-publish authorize-subscribe
                    max-send-queue on-connect on-disconnect on-publish max-connections
                    max-sessions max-subscriptions max-retained-messages max-topic-levels
-                   max-publish-rate max-pending-connections write-timeout sys-interval))
+                   max-publish-rate max-pending-connections write-timeout sys-interval
+                   store on-store-error))
   (apply #'make-instance 'broker initargs))
 
 (defmacro with-broker-lock ((broker) &body body)
@@ -357,8 +388,18 @@ rather than dropping the connection unexplained."
 ;;; ------------------------------------------------------------------
 ;;; Sending to a connection
 
+(defstruct (gated (:constructor make-gated (lsn item)))
+  "An outgoing item that waits until the store's record LSN is durable."
+  lsn item)
+
 (defun conn-send (conn packet-or-octets)
-  (mailbox-put (conn-outbox conn) packet-or-octets))
+  "Queue PACKET-OR-OCTETS (or :CLOSE) for the connection's writer. With a
+store, the writer holds it until every record appended so far is durable: a
+packet never reports state that a crash could still lose."
+  (let* ((store (broker-store (conn-broker conn)))
+         (lsn (and store (store-pending-lsn store))))
+    (mailbox-put (conn-outbox conn)
+                 (if lsn (make-gated lsn packet-or-octets) packet-or-octets))))
 
 (defparameter +close-grace+ 2
   "Seconds a connection being closed has to flush its queue. Its writer may be
@@ -384,6 +425,12 @@ connection down.")
   (let ((tr (conn-transport conn)))
     (loop
       (let ((item (mailbox-get (conn-outbox conn))))
+        (when (gated-p item)
+          ;; If the store failed the state behind this packet may be lost:
+          ;; end the connection rather than acknowledge it.
+          (unless (store-wait (broker-store (conn-broker conn)) (gated-lsn item))
+            (return))
+          (setf item (gated-item item)))
         (when (eq item :close) (return))
         (handler-case
             (let ((octets (if (typep item 'packet) (encode-packet item) item)))
@@ -456,19 +503,24 @@ maximum packet size, in which case it is discarded (3.1.2.11.4)."
 (defun pump-session (session)
   "Move pending QoS 1/2 deliveries into flight while the client's receive
 maximum allows."
-  (let ((conn (live-connection session)))
+  (let* ((conn (live-connection session))
+         (broker (and conn (conn-broker conn))))
     (when conn
       (loop while (and (< (hash-table-count (session-inflight session))
                           (conn-receive-maximum conn))
                        (< (hash-table-count (session-inflight session)) 65535)
                        (not (fifo-empty-p (session-pending session))))
             do (let ((d (fifo-pop (session-pending session))))
-                 (unless (expired-p (delivery-stored d))
-                   (setf (delivery-packet-id d) (session-allocate-packet-id session)
-                         (delivery-seq d) (incf (session-next-seq session)))
-                   (setf (gethash (delivery-packet-id d) (session-inflight session)) d)
-                   (unless (send-delivery conn d)
-                     (remhash (delivery-packet-id d) (session-inflight session)))))))))
+                 (if (expired-p (delivery-stored d))
+                     (drop-delivery broker d)
+                     (progn
+                       (setf (delivery-packet-id d) (session-allocate-packet-id session)
+                             (delivery-seq d) (incf (session-next-seq session)))
+                       (setf (gethash (delivery-packet-id d) (session-inflight session)) d)
+                       (persist-delivery-sent broker d)
+                       (unless (send-delivery conn d)
+                         (remhash (delivery-packet-id d) (session-inflight session))
+                         (drop-delivery broker d)))))))))
 
 (defun session-enqueue (broker session stored qos retain sub-ids)
   (when (expired-p stored)
@@ -491,7 +543,8 @@ maximum allows."
                            (session-client-id session)
                            (message-topic (stored-message-message stored)))
                 (count-stat broker messages-dropped))
-              (fifo-push (session-pending session) d))
+              (progn (fifo-push (session-pending session) d)
+                     (persist-delivery broker session d)))
           (pump-session session)))
     t))
 
@@ -572,11 +625,11 @@ that leaves wills."
   (let* ((msg (stored-message-message stored))
          (topic (message-topic msg)))
     (cond ((zerop (length (message-payload msg)))
-           (remhash topic (broker-retained broker)))
+           (set-retained broker topic nil))
           ((and (stored-message-origin stored)
                 (retained-quota-exceeded-p broker topic (message-payload msg)))
            (log-event :warn "retained message limit reached; not retaining ~s" topic))
-          (t (setf (gethash topic (broker-retained broker)) stored)))))
+          (t (set-retained broker topic stored)))))
 
 (defun publish-stored (broker stored)
   "Retain (if flagged) and route. Broker lock held."
@@ -591,14 +644,19 @@ that leaves wills."
   (let ((will (session-will session)))
     (setf (session-will session) nil
           (session-will-at session) nil)
+    (persist-session broker session)
     (when will
       (log-event :info "publishing will of ~a to ~s" (session-client-id session)
                  (message-topic (stored-message-message will)))
-      ;; Expiry counts from when the will is published.
+      ;; Expiry counts from when the will is published. A copy, since the
+      ;; store's record of the will has no expiry.
       (let ((interval (getf (message-properties (stored-message-message will))
-                            :message-expiry-interval)))
-        (setf (stored-message-expires-at will) (and interval (+ (now) interval))))
-      (publish-stored broker will))))
+                            :message-expiry-interval))
+            (will (copy-stored-message will)))
+        (setf (stored-message-expires-at will) (and interval (+ (now) interval))
+              (stored-message-id will) nil
+              (stored-message-refs will) 0)
+        (publish-stored broker will)))))
 
 (defun end-session (broker session)
   (when (session-will-at session)
@@ -611,6 +669,7 @@ that leaves wills."
            (session-subscriptions session))
   (when (eq (gethash (session-client-id session) (broker-sessions broker)) session)
     (remhash (session-client-id session) (broker-sessions broker)))
+  (persist-session-end broker session)
   (log-event :debug "session ~a ended" (session-client-id session)))
 
 (defun detach-connection (broker conn)
@@ -619,15 +678,21 @@ that leaves wills."
   (let ((session (conn-session conn)))
     (when (and session (eq (session-connection session) conn))
       (setf (session-connection session) nil)
-      (if (and (conn-publish-will conn) (session-will session))
-          (if (zerop (session-will-delay session))
-              (publish-will broker session)
-              (setf (session-will-at session) (+ (now) (session-will-delay session))))
-          (setf (session-will session) nil))
-      (let ((interval (session-expiry-interval session)))
-        (cond ((zerop interval) (end-session broker session))
-              ((= interval #xFFFFFFFF) (setf (session-expires-at session) nil))
-              (t (setf (session-expires-at session) (+ (now) interval))))))))
+      ;; A broker with a store that is stopping keeps wills and sessions, as
+      ;; a crash would: they are published and ended after it restarts.
+      (let ((keep (and (broker-store broker)
+                       (not (broker-running broker))
+                       (not (broker-stop-publishes-wills broker)))))
+        (cond ((not (and (conn-publish-will conn) (session-will session)))
+               (setf (session-will session) nil))
+              ((or keep (plusp (session-will-delay session)))
+               (setf (session-will-at session) (+ (now) (session-will-delay session))))
+              (t (publish-will broker session)))
+        (let ((interval (session-expiry-interval session)))
+          (cond ((and (zerop interval) (not keep)) (end-session broker session))
+                (t (setf (session-expires-at session)
+                         (if (= interval #xFFFFFFFF) nil (+ (now) interval)))
+                   (persist-session broker session))))))))
 
 ;;; ------------------------------------------------------------------
 ;;; CONNECT
@@ -798,6 +863,7 @@ allows short bursts."
                   (conn-session conn) session
                   (conn-state conn) :connected
                   (conn-connected-at conn) (get-universal-time))
+            (persist-session broker session)
             (release-pending broker conn)
             (count-stat broker connects)
             (clrhash (conn-inbound-aliases conn))
@@ -847,7 +913,8 @@ allows short bursts."
                   (if (eq (delivery-state d) :pubrel)
                       (conn-send conn (make-instance 'pubrel-packet :id (delivery-packet-id d)))
                       (unless (send-delivery conn d :dup t)
-                        (remhash (delivery-packet-id d) (session-inflight session))))))
+                        (remhash (delivery-packet-id d) (session-inflight session))
+                        (drop-delivery broker d)))))
               (pump-session session)))))
       (call-hook :on-connect (broker-on-connect broker) conn))))
 
@@ -896,7 +963,11 @@ allows short bursts."
                            (t (call-policy-hook :authorize-publish authz (conn-client-id conn)
                                                 (conn-username conn) topic qos
                                                 (packet-retain p)))))
-           (hook-failed (eq decision :error))
+           (store (broker-store broker))
+           (hook-failed (or (eq decision :error)
+                            ;; Without a working store a QoS 1/2 message
+                            ;; cannot be acknowledged as kept.
+                            (and store (plusp qos) (store-failed store))))
            (allowed (and (not too-deep) (not hook-failed) decision))
            (over-quota too-deep)
            (session (conn-session conn))
@@ -936,7 +1007,8 @@ allows short bursts."
             (case qos
               (1 (conn-send conn (make-instance 'puback-packet :id id :reason-code rc)))
               (2 (unless (reason-code-error-p rc)
-                   (setf (gethash id (session-inbound-qos2 session)) t))
+                   (setf (gethash id (session-inbound-qos2 session)) t)
+                   (persist-inbound-qos2 broker session id))
                  (conn-send conn (make-instance 'pubrec-packet :id id :reason-code rc)))))))
       (when published
         (call-hook :on-publish (broker-on-publish broker) conn published)))))
@@ -945,7 +1017,8 @@ allows short bursts."
   (with-broker-lock ((conn-broker conn))
     (let ((session (conn-session conn)) (id (packet-id p)))
       (if (remhash id (session-inbound-qos2 session))
-          (conn-send conn (make-instance 'pubcomp-packet :id id))
+          (progn (persist-inbound-qos2-delete (conn-broker conn) session id)
+                 (conn-send conn (make-instance 'pubcomp-packet :id id)))
           (conn-send conn (make-instance 'pubcomp-packet :id id :reason-code #x92))))))
 
 (defmethod broker-handle ((conn broker-connection) (p puback-packet))
@@ -954,6 +1027,7 @@ allows short bursts."
            (d (gethash (packet-id p) (session-inflight session))))
       (when (and d (= (delivery-qos d) 1))
         (remhash (packet-id p) (session-inflight session))
+        (drop-delivery (conn-broker conn) d)
         (pump-session session)))))
 
 (defmethod broker-handle ((conn broker-connection) (p pubrec-packet))
@@ -965,8 +1039,10 @@ allows short bursts."
         ((and d (= (delivery-qos d) 2))
          (if (reason-code-error-p (packet-reason-code p))
              (progn (remhash id (session-inflight session))
+                    (drop-delivery (conn-broker conn) d)
                     (pump-session session))
              (progn (setf (delivery-state d) :pubrel)
+                    (persist-delivery-pubrel (conn-broker conn) d)
                     (conn-send conn (make-instance 'pubrel-packet :id id)))))
         (t (conn-send conn (make-instance 'pubrel-packet :id id :reason-code #x92)))))))
 
@@ -976,6 +1052,7 @@ allows short bursts."
            (d (gethash (packet-id p) (session-inflight session))))
       (when (and d (eq (delivery-state d) :pubrel))
         (remhash (packet-id p) (session-inflight session))
+        (drop-delivery (conn-broker conn) d)
         (pump-session session)))))
 
 (defun filter-has-wildcard-p (filter)
@@ -1040,6 +1117,7 @@ allows short bursts."
                                   (entry (make-sub-entry granted real share-name sub-id))
                                   (existed (gethash filter (session-subscriptions session))))
                              (setf (gethash filter (session-subscriptions session)) entry)
+                             (persist-subscription broker session filter entry)
                              (trie-insert (broker-trie broker) real (session-client-id session)
                                           entry :share-name share-name)
                              (when (and (null share-name)
@@ -1066,7 +1144,7 @@ allows short bursts."
                                                    (when (sub-entry-identifier entry)
                                                      (list (sub-entry-identifier entry)))))))
                          (broker-retained broker))
-                (dolist (topic expired) (remhash topic (broker-retained broker)))))))))))
+                (dolist (topic expired) (set-retained broker topic nil))))))))))
 
 (defmethod broker-handle ((conn broker-connection) (p unsubscribe-packet))
   (let ((broker (conn-broker conn)))
@@ -1077,6 +1155,7 @@ allows short bursts."
                                 (if entry
                                     (progn
                                       (remhash filter (session-subscriptions session))
+                                      (persist-unsubscription broker session filter)
                                       (trie-remove (broker-trie broker) (sub-entry-filter entry)
                                                    (session-client-id session)
                                                    :share-name (sub-entry-share-name entry))
@@ -1316,14 +1395,17 @@ are already; then return NIL, logging at most once a second."
                                           (conn-client-id conn))
                                (count-stat broker keep-alive-timeouts)
                                (conn-close conn #x8D))))))
-               (dolist (session (loop for s being the hash-values of (broker-sessions broker)
-                                      collect s))
-                 (when (and (session-will-at session) (>= now (session-will-at session)))
-                   (publish-will broker session))
-                 (when (and (null (session-connection session))
-                            (session-expires-at session)
-                            (>= now (session-expires-at session)))
-                   (end-session broker session)))
+               ;; Checked again: STOP-BROKER may have run while this waited.
+               (when (broker-running broker)
+                 (dolist (session (loop for s being the hash-values of (broker-sessions broker)
+                                        collect s))
+                   (when (and (session-will-at session) (>= now (session-will-at session)))
+                     (publish-will broker session))
+                   (when (and (null (session-connection session))
+                              (session-expires-at session)
+                              (>= now (session-expires-at session)))
+                     (end-session broker session)))
+                 (compact-store broker))
                (let ((interval (broker-sys-interval broker)))
                  (when (and interval (>= (- now (broker-sys-published-at broker)) interval))
                    (setf (broker-sys-published-at broker) now)
@@ -1343,12 +1425,34 @@ lock held."
 ;;; ------------------------------------------------------------------
 ;;; Public interface
 
+(defun open-store (broker)
+  "Load the broker's state from its store, write it back as a snapshot, and
+start the store. Broker lock held."
+  (let ((store (broker-store broker)))
+    ;; Start from the store alone, not from a previous run of this broker.
+    (clrhash (broker-sessions broker))
+    (clrhash (broker-retained broker))
+    (setf (slot-value broker 'trie) (make-tnode))
+    (let ((records (store-open store)))
+      (handler-bind ((error (lambda (e)
+                              (declare (ignore e))
+                              (ignore-errors (store-close store)))))
+        (load-broker-state broker records)
+        (store-replace store (snapshot-records broker))
+        (store-start store (lambda (condition)
+                             (call-hook :on-store-error (broker-on-store-error broker)
+                                        condition)))))))
+
 (defun start-broker (broker)
-  "Open the broker's listeners and start serving. Returns the broker."
+  "Open the broker's listeners and start serving. Returns the broker. A
+broker with a store first loads its state from it."
   (with-broker-lock (broker)
     (when (broker-running broker)
       (error 'mqtt-error :message "broker is already running"))
+    (when (broker-store broker)
+      (open-store broker))
     (setf (broker-running broker) t
+          (broker-stop-publishes-wills broker) t
           (broker-started-at broker) (now)))
   (handler-bind ((error (lambda (e)
                           (declare (ignore e))
@@ -1386,12 +1490,16 @@ lock held."
             (error (e) (log-event :error "broker-subscribe function for ~s: ~a"
                                   (local-subscription-filter ls) e))))))))
 
-(defun stop-broker (broker &key (timeout 5))
+(defun stop-broker (broker &key (timeout 5) (publish-wills (null (broker-store broker))))
   "Disconnect every client with 0x8B (Server shutting down) and close the
-listeners."
+listeners. With PUBLISH-WILLS true the wills of the clients connected are
+published now; the default for a broker with a store is to keep them, as a
+crash would, so they are published after a restart unless the clients
+reconnect within their will delay."
   (let ((conns '()))
     (with-broker-lock (broker)
-      (setf (broker-running broker) nil)
+      (setf (broker-running broker) nil
+            (broker-stop-publishes-wills broker) publish-wills)
       (setf conns (loop for c being the hash-keys of (broker-connections broker) collect c))
       (dolist (c conns)
         (if (eq (conn-state c) :connected)
@@ -1413,6 +1521,9 @@ listeners."
         (transport-shutdown (conn-transport c)))
       (dolist (c conns)
         (join-quietly (conn-reader-thread c) 2)))
+    (let ((store (broker-store broker)))
+      (when store
+        (store-close store)))
     broker))
 
 (defmacro with-broker ((var &rest args) &body body)
@@ -1489,7 +1600,7 @@ by topic. Broker lock held."
                (cond ((expired-p stored) (push topic expired))
                      ((topic-matches-p filter topic) (push stored live))))
              (broker-retained broker))
-    (dolist (topic expired) (remhash topic (broker-retained broker)))
+    (dolist (topic expired) (set-retained broker topic nil))
     (sort live #'string< :key (lambda (s) (message-topic (stored-message-message s))))))
 
 (defun broker-stats (broker)
@@ -1584,5 +1695,5 @@ subscriptions, # does not match topics starting with $."
   (with-broker-lock (broker)
     (let ((gone (live-retained broker filter)))
       (dolist (stored gone)
-        (remhash (message-topic (stored-message-message stored)) (broker-retained broker)))
+        (set-retained broker (message-topic (stored-message-message stored)) nil))
       (length gone))))

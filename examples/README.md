@@ -21,6 +21,7 @@ needs to be running. To use a broker you already have, remove the
 | `broker.lisp`           | Broker with authenticate and authorize hooks, capability limits, logging, `broker-publish` |
 | `tls.lisp`              | Mutual TLS: cl+ssl broker, pure-tls client, and a client refused for having no certificate |
 | `websocket.lisp`        | A broker with TCP and WebSocket listeners, a WebSocket client with a `:handler` subscription, `broker-stats` |
+| `persistence.lisp`      | A broker with a file store, stopped while a session holds queued messages, and a second broker that resumes them |
 
 `tls.lisp` loads both TLS systems and needs the `openssl` command to create a
 throwaway CA and certificates in the temporary directory.

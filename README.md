@@ -329,7 +329,7 @@ Supported:
   identifiers, and shared subscriptions (round robin, preferring connected
   members).
 - **Sessions:** persistent sessions with expiry, session takeover, and assigned
-  client identifiers.
+  client identifiers, optionally kept across restarts (see Persistence).
 - **Will messages:** published with will delay; a reconnect before the delay
   cancels the will.
 - **Message expiry:** applies to retained and queued messages.
@@ -360,8 +360,71 @@ yourself, two restarts are available:
 `valid-reason-code-p` tells whether a packet kind (`:puback`, `:suback`, ...)
 may carry a code.
 
-Sessions and retained messages are kept in memory. There is no persistence
-across broker restarts and no bridging.
+There is no bridging.
+
+### Persistence
+
+By default the broker keeps everything in memory. With a store it keeps its
+state across restarts and crashes:
+
+```lisp
+(mqtt5:make-broker :store (mqtt5:make-file-store "/var/lib/mqtt5/")
+                   :on-store-error (lambda (condition) (alert condition)))
+```
+
+`start-broker` loads the store before it opens any listener. The store keeps:
+
+- sessions with a session expiry interval, with their subscriptions, their
+  queued and in-flight QoS 1/2 messages, and the state of unfinished QoS 2
+  exchanges in both directions;
+- the wills of connected clients;
+- retained messages, except those on `$SYS` topics.
+
+QoS 0 messages are never queued, so a restart loses none that would otherwise
+have been delivered. Topic aliases, statistics and `broker-subscribe`
+subscribers belong to the running process and are not kept.
+
+Nothing is sent to a client until the state behind it is on disk. A PUBACK or
+PUBREC therefore means the message survives a crash, and after a restart an
+unacknowledged message is resent with DUP set and the same packet identifier.
+
+`make-file-store` keeps a snapshot and an append-only log in its directory.
+Its own thread writes the log, so concurrent acknowledgements share one fsync.
+`:sync` says what acknowledgements wait for:
+
+| `:sync` | Acknowledgement waits for | Survives |
+| --- | --- | --- |
+| `:ack` (default) | fsync (`F_FULLFSYNC` on macOS) | broker crash and power loss |
+| `:interval` | the write to the OS; fsync every `:sync-interval` seconds (default 1) | broker crash |
+| `:none` | the write to the OS; fsync on close | broker crash |
+
+When the log outgrows `:compact-size` (default 64 MiB) and twice the snapshot,
+the broker writes a new snapshot and deletes the old files. The snapshot is
+built while the broker lock is held, so a very large state pauses traffic
+briefly. On load, a record cut short or corrupted by a crash ends the log
+with a warning; a corrupt snapshot stops the broker from starting. A lock on
+the directory stops two brokers from sharing it. The lock is released when
+the process dies, so a crash never leaves the directory locked.
+
+Times are stored as wall-clock times, so session and message expiry keep
+counting while the broker is down. A client that was connected when the
+broker stopped or crashed counts as disconnected from the restart:
+
+- its session expiry starts then;
+- its will is published after its will delay, unless the client reconnects
+  first.
+
+`stop-broker` keeps the wills of a broker with a store in the same way. Pass
+`:publish-wills t` to publish them at the stop instead, as a broker without a
+store does.
+
+If the store fails (a full disk, say), `:on-store-error` is called with the
+condition. The broker keeps running from memory, but answers QoS 1/2 PUBLISHes
+with `#x80` (Unspecified error) because it can no longer keep them.
+
+`make-memory-store` keeps the records in memory. Passing it to a new broker
+in the same process starts that broker with the state of a stopped one, which
+is useful in tests.
 
 ## Logging
 
@@ -470,7 +533,7 @@ unmasked frame, or that does not finish the handshake within
 
 ## Tests
 
-`make test` runs 849 checks:
+`make test` runs 947 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.
@@ -482,13 +545,18 @@ unmasked frame, or that does not finish the handshake within
 - **WebSocket:** the handshake and framing rules, ws and wss with both TLS
   backends, and frames arriving in short reads.
 - **Interoperability:** with Eclipse Mosquitto, over TCP, TLS and WebSocket.
+- **Persistence:** restarts with both stores and all sync modes, torn logs,
+  compaction, and a broker process killed with `kill -9` while clients
+  publish. Random traffic is also replayed to check that loading the store
+  reproduces the live state.
 
 The TLS tests need `openssl` and the interop tests need `mosquitto`,
 `mosquitto_pub` and `mosquitto_sub`, version 2.1 or later for WebSocket. Without those tools the tests are
 skipped, not failed.
 
 `make fuzz` fuzzes the codec and a live broker for a few minutes and exits
-non-zero on any finding. `FUZZ_CODEC`, `FUZZ_BROKER` and `FUZZ_SEED` set the
+non-zero on any finding. The broker records its state in a memory store, and
+the fuzzer checks that loading the store reproduces it. `FUZZ_CODEC`, `FUZZ_BROKER` and `FUZZ_SEED` set the
 number of inputs, the number of broker sessions and the seed. A failing run
 prints its seed so it can be reproduced.
 

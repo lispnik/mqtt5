@@ -128,6 +128,9 @@
    #:broker-retained-messages
    #:broker-clear-retained
    #:broker-stats
+   ;; Persistence
+   #:make-file-store
+   #:make-memory-store
    ;; Broker connections, as seen by hooks
    #:*connection*
    #:connection-client-id

@@ -15,7 +15,7 @@ ocicl install usocket bordeaux-threads cl+ssl pure-tls fiveam
 # Whole suite; exits non-zero on failure
 make test
 
-# One suite: codec, topics, broker, client, tls, interop, websocket (all children of the root suite mqtt5)
+# One suite: codec, topics, broker, client, tls, interop, websocket, persistence (all children of the root suite mqtt5)
 sbcl --non-interactive --eval '(asdf:load-system "mqtt5/tests")' \
      --eval '(uiop:quit (if (fiveam:run! (quote mqtt5/tests::codec)) 0 1))'
 
@@ -53,6 +53,7 @@ Layers, bottom up:
 - **`transport`**: a byte transport over plain TCP or a TLS backend. Client and broker both sit on top of it.
 - **`websocket`**: MQTT over WebSocket. After the opening handshake, `websocket-upgrade` replaces the transport's stream with a `websocket-stream` (a Gray stream) over the TCP or TLS stream, so the IO mode is unchanged; `transport-base-stream` keeps the stream underneath (the TLS backends need it for peer certificates). Its `listen` is true only when data-frame payload is waiting, and the reader answers pings itself under the stream's write lock (taken after the transport's send lock). SHA-1 and base64 are implemented here to keep the core free of dependencies.
 - **`client`** and **`broker`**: independent of each other; both are built on the codec and transport only.
+- **`store`** and **`persistence`**: broker state across restarts. `store` holds opaque records and knows nothing about MQTT: `file-store` (snapshot plus append-only log, CRC per record, its own writer thread for group commit; fsync and flock are called through `sb-alien`) and `memory-store`. `persistence` encodes the records and has the `persist-*` functions `broker.lisp` calls at every mutation, plus loading and snapshots.
 
 ### Transport and TLS backends
 
@@ -82,7 +83,15 @@ QoS 1/2 publishes, subscribes, unsubscribes, re-authentication and requests are 
 
 ### Broker threading
 
-One accept thread per listener, a reader and a writer thread per connection, and one housekeeping thread (keep alive, will delays, session expiry). A single broker lock guards sessions, subscriptions and retained messages; the sections of `broker.lisp` marked "broker lock held" assume the caller holds it. Outbound packets are queued to the connection's writer thread, so a slow subscriber never blocks a publisher. All state is in memory.
+One accept thread per listener, a reader and a writer thread per connection, and one housekeeping thread (keep alive, will delays, session expiry). A single broker lock guards sessions, subscriptions and retained messages; the sections of `broker.lisp` marked "broker lock held" assume the caller holds it. Outbound packets are queued to the connection's writer thread, so a slow subscriber never blocks a publisher. State is in memory, mirrored to the store if the broker has one.
+
+### Persistence rules
+
+- Every change to a session's subscriptions, queued or in-flight deliveries, inbound QoS 2 ids, will or expiry, and to the retained table, must call the matching `persist-*` function (or `set-retained`, `drop-delivery`) under the broker lock. A missed call shows up as a mismatch in the `store-mirrors-broker` test and in `make fuzz`, which compare the live state with a reload of the store.
+- Appending a record does no I/O (it is called under the broker lock). `conn-send` tags each outgoing item with the store's latest LSN and the writer waits for it to be durable, which is what makes a PUBACK mean "kept". Lock order: broker lock, then the store's lock.
+- Message bodies are shared: `stored-message-refs` counts stored references (deliveries with an id, retained entries, a session's `logged-will`). Never mutate a stored message that has an id; `publish-will` copies the will for that reason.
+- Times in records are universal times (`put-time`/`get-time`); monotonic `(now)` values do not survive a restart.
+- A session that has ended (`session-ended`) records nothing more: a connection being taken over can still run handlers against it.
 
 ## Tests
 
