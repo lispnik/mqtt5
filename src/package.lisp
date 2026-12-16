@@ -131,6 +131,16 @@
    ;; Persistence
    #:make-file-store
    #:make-memory-store
+   #:store
+   #:store-open
+   #:store-start
+   #:store-append
+   #:store-pending-lsn
+   #:store-wait
+   #:store-replace
+   #:store-compact-wanted-p
+   #:store-failed
+   #:store-close
    ;; Broker connections, as seen by hooks
    #:*connection*
    #:connection-client-id

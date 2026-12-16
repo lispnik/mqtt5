@@ -29,7 +29,8 @@
                 #:delivery-packet-id #:delivery-state #:delivery-qos #:delivery-retain
                 #:delivery-sub-ids #:delivery-stored #:delivery-seq
                 #:stored-message-message #:stored-message-origin
-                #:stored-message-expires-at #:stored-message-id #:stored-message-refs)
+                #:stored-message-expires-at #:stored-message-id #:stored-message-refs
+                #:snapshot-records #:message-from-publish)
   (:export #:run-tests))
 
 (in-package #:mqtt5/tests)

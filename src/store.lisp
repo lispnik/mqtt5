@@ -4,15 +4,17 @@
 ;;;;
 ;;;; Copyright (C) 2026 Matthew Kennedy <burnsidemk@gmail.com>
 ;;;;
-;;;; Stores: where a broker keeps its sessions and retained messages across
-;;;; restarts. A store holds opaque records (octet vectors) that
-;;;; persistence.lisp encodes; it knows nothing about MQTT.
+;;;; Stores: where a broker keeps its sessions and retained messages, and a
+;;;; client its session state, across restarts. A store holds opaque records
+;;;; (octet vectors) that persistence.lisp encodes; it knows nothing about
+;;;; MQTT.
 ;;;;
-;;;; The broker appends records while holding its lock, so appending must not
-;;;; do I/O. Each append returns a log sequence number (LSN), and STORE-WAIT
-;;;; blocks until the record with that LSN is durable. The broker sends
-;;;; nothing to a client until the records appended before it are durable, so
-;;;; a PUBACK never acknowledges a message a crash could lose.
+;;;; Records are appended while the broker's (or client's) lock is held, so
+;;;; appending must not do I/O. Each append returns a log sequence number
+;;;; (LSN), and STORE-WAIT blocks until the record with that LSN is durable.
+;;;; The broker sends nothing to a client until the records appended before
+;;;; it are durable, so a PUBACK never acknowledges a message a crash could
+;;;; lose.
 ;;;;
 ;;;; FILE-STORE keeps a snapshot and an append-only log in a directory. Its
 ;;;; own thread writes the log, so many appends share one fsync (group
@@ -24,10 +26,13 @@
 ;;; ------------------------------------------------------------------
 ;;; Protocol
 
-(defclass broker-store ()
+(defclass store ()
   ()
-  (:documentation "Where a broker keeps its state across restarts. See
-MAKE-FILE-STORE and MAKE-MEMORY-STORE."))
+  (:documentation "Where a broker or client keeps its state across restarts.
+See MAKE-FILE-STORE and MAKE-MEMORY-STORE. A new kind of store subclasses
+STORE and implements at least STORE-OPEN, STORE-APPEND, STORE-REPLACE and
+STORE-CLOSE; the other generic functions have defaults suitable for a store
+whose STORE-APPEND is durable when it returns."))
 
 (defgeneric store-open (store)
   (:documentation "Claim STORE for one broker and return its records, oldest
@@ -51,8 +56,14 @@ durable, else NIL."))
 the store failed (or closed) first."))
 
 (defgeneric store-replace (store records)
-  (:documentation "Make RECORDS, a list of octet vectors describing the whole
-state, the store's new contents. Records appended afterwards follow them."))
+  (:documentation "Make RECORDS the store's new contents: the whole state,
+replacing everything appended so far. RECORDS is a list of octet vectors, or a
+function of no arguments returning one, which the store may call later and on
+another thread (the broker passes a function so that encoding happens outside
+its lock). Records appended afterwards follow them."))
+
+(defun snapshot-list (records)
+  (if (functionp records) (funcall records) records))
 
 (defgeneric store-compact-wanted-p (store)
   (:documentation "True if the broker should call STORE-REPLACE with a
@@ -64,11 +75,89 @@ snapshot to bound the store's size."))
 (defgeneric store-close (store)
   (:documentation "Make everything appended durable and release the store."))
 
+(defmethod store-start ((store store) on-error)
+  (declare (ignore on-error))
+  nil)
+
+(defmethod store-pending-lsn ((store store)) nil)
+
+(defmethod store-wait ((store store) lsn)
+  (declare (ignore lsn))
+  t)
+
+(defmethod store-compact-wanted-p ((store store)) nil)
+
+(defmethod store-failed ((store store)) nil)
+
+;;; ------------------------------------------------------------------
+;;; Encoding helpers for records (persistence.lisp, client-persistence.lisp)
+
+(defun put-uint (buf n)
+  "An unsigned integer of any size, seven bits per byte, low bits first."
+  (loop
+    (let ((b (logand n #x7F)))
+      (setf n (ash n -7))
+      (if (plusp n)
+          (put-u8 buf (logior b #x80))
+          (return (put-u8 buf b))))))
+
+(defun get-uint (ib)
+  (let ((value 0) (shift 0))
+    (loop
+      (when (> shift 63) (malformed "store integer too long"))
+      (let ((b (get-u8 ib "store integer")))
+        (setf value (logior value (ash (logand b #x7F) shift)))
+        (incf shift 7)
+        (when (< b #x80) (return value))))))
+
+(defun put-blob (buf octets)
+  (put-uint buf (length octets))
+  (let* ((start (fill-pointer buf))
+         (end (+ start (length octets))))
+    (when (< (array-dimension buf 0) end)
+      (setf buf (adjust-array buf (max end (* 2 (array-dimension buf 0))))))
+    (setf (fill-pointer buf) end)
+    (replace buf octets :start1 start)
+    buf))
+
+(defun get-blob (ib)
+  (get-octets ib (get-uint ib) "store data"))
+
+(defun put-opt-string (buf string)
+  (if string
+      (progn (put-u8 buf 1) (put-string buf string))
+      (put-u8 buf 0)))
+
+(defun get-opt-string (ib)
+  (if (zerop (get-u8 ib)) nil (get-string ib)))
+
+(defun put-time (buf mono)
+  "A monotonic time as a universal time, 0 for NIL."
+  (put-uint buf (if mono (max 1 (+ (get-universal-time) (round (- mono (now))))) 0)))
+
+(defun get-time (ib)
+  "A universal time as a monotonic time, NIL for 0."
+  (let ((u (get-uint ib)))
+    (if (zerop u) nil (+ (now) (- u (get-universal-time))))))
+
+(defmacro record ((buf type) &body body)
+  `(let ((,buf (make-obuf 64)))
+     (put-u8 ,buf ,type)
+     ,@body
+     (obuf-octets ,buf)))
+
+(defmacro record-case (type &body clauses)
+  (let ((v (gensym)))
+    `(let ((,v ,type))
+       (cond ,@(loop for (constant . body) in clauses
+                     collect `((eql ,v ,constant) ,@body))
+             (t (malformed "unknown store record type ~d" ,v))))))
+
 ;;; ------------------------------------------------------------------
 ;;; Memory store: records in a vector. For tests, and for keeping state
 ;;; across STOP-BROKER and START-BROKER of brokers in one process.
 
-(defclass memory-store (broker-store)
+(defclass memory-store (store)
   ((lock :initform (bt:make-lock "mqtt5 memory store") :reader memory-store-lock)
    (records :initform (make-array 0 :adjustable t :fill-pointer 0)
             :accessor memory-store-vector)
@@ -78,7 +167,7 @@ snapshot to bound the store's size."))
 
 (defun make-memory-store ()
   "A store that keeps records in memory. Pass the same store to a new broker
-to start it with the state of a stopped one."
+(or client) to start it with the state of a stopped one."
   (make-instance 'memory-store))
 
 (defun memory-store-records (store)
@@ -89,28 +178,19 @@ to start it with the state of a stopped one."
 (defmethod store-open ((store memory-store))
   (bt:with-lock-held ((memory-store-lock store))
     (when (memory-store-open-p store)
-      (error 'mqtt-error :message "the memory store is in use by another broker"))
+      (error 'mqtt-error :message "the memory store is in use"))
     (setf (memory-store-open-p store) t)
     (coerce (memory-store-vector store) 'list)))
-
-(defmethod store-start ((store memory-store) on-error)
-  (declare (ignore on-error))
-  nil)
 
 (defmethod store-append ((store memory-store) record)
   (bt:with-lock-held ((memory-store-lock store))
     (vector-push-extend record (memory-store-vector store))
     (incf (memory-store-lsn store))))
 
-(defmethod store-pending-lsn ((store memory-store)) nil)
-
-(defmethod store-wait ((store memory-store) lsn)
-  (declare (ignore lsn))
-  t)
-
 (defmethod store-replace ((store memory-store) records)
   (bt:with-lock-held ((memory-store-lock store))
-    (let ((v (make-array (length records) :adjustable t :fill-pointer 0)))
+    (let* ((records (snapshot-list records))
+           (v (make-array (length records) :adjustable t :fill-pointer 0)))
       (dolist (r records) (vector-push-extend r v))
       (setf (memory-store-vector store) v
             (memory-store-base store) (length records)))))
@@ -119,8 +199,6 @@ to start it with the state of a stopped one."
   (bt:with-lock-held ((memory-store-lock store))
     (> (fill-pointer (memory-store-vector store))
        (max 1000 (* 2 (memory-store-base store))))))
-
-(defmethod store-failed ((store memory-store)) nil)
 
 (defmethod store-close ((store memory-store))
   (bt:with-lock-held ((memory-store-lock store))
@@ -244,7 +322,7 @@ corrupt tail). Second value is the offset where parsing stopped."
 ;;; ------------------------------------------------------------------
 ;;; File store
 
-(defclass file-store (broker-store)
+(defclass file-store (store)
   ((directory :initarg :directory :reader file-store-directory)
    (sync :initarg :sync :reader file-store-sync)
    (sync-interval :initarg :sync-interval :reader file-store-sync-interval)
@@ -279,6 +357,7 @@ corrupt tail). Second value is the offset where parsing stopped."
 (defun make-file-store (directory &key (sync :ack) (sync-interval 1)
                                        (compact-size (* 64 1024 1024)))
   "A store in DIRECTORY (created if missing), holding a snapshot and a log.
+A directory holds the state of one broker or one client.
 
 SYNC says when acknowledgements wait for the disk:
   :ACK       QoS 1/2 acknowledgements are sent only after the records are
@@ -317,7 +396,7 @@ COMPACT-SIZE  Log size in bytes beyond which (and beyond twice the snapshot)
     (ensure-directories-exist dir)
     (let ((fd (lock-file (merge-pathnames "lock" dir))))
       (unless fd
-        (error 'mqtt-error :message (format nil "store ~a is in use by another broker" dir)))
+        (error 'mqtt-error :message (format nil "store ~a is in use" dir)))
       (setf (fs-lock-fd store) fd))
     (handler-bind ((error (lambda (e)
                             (declare (ignore e))
@@ -365,9 +444,11 @@ COMPACT-SIZE  Log size in bytes beyond which (and beyond twice the snapshot)
     s))
 
 (defun write-snapshot (store records)
-  "Write RECORDS (unframed) as the next generation's snapshot, start its log,
-and delete the files of earlier generations. Store thread, or startup."
-  (let* ((old (fs-generation store))
+  "Write RECORDS (unframed, or a function returning them) as the next
+generation's snapshot, start its log, and delete the files of earlier
+generations. Store thread, or startup."
+  (let* ((records (snapshot-list records))
+         (old (fs-generation store))
          (g (1+ old))
          (dir (file-store-directory store))
          (tmp (store-file store "snapshot" g t))

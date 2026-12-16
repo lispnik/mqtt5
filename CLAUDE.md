@@ -53,7 +53,7 @@ Layers, bottom up:
 - **`transport`**: a byte transport over plain TCP or a TLS backend. Client and broker both sit on top of it.
 - **`websocket`**: MQTT over WebSocket. After the opening handshake, `websocket-upgrade` replaces the transport's stream with a `websocket-stream` (a Gray stream) over the TCP or TLS stream, so the IO mode is unchanged; `transport-base-stream` keeps the stream underneath (the TLS backends need it for peer certificates). Its `listen` is true only when data-frame payload is waiting, and the reader answers pings itself under the stream's write lock (taken after the transport's send lock). SHA-1 and base64 are implemented here to keep the core free of dependencies.
 - **`client`** and **`broker`**: independent of each other; both are built on the codec and transport only.
-- **`store`** and **`persistence`**: broker state across restarts. `store` holds opaque records and knows nothing about MQTT: `file-store` (snapshot plus append-only log, CRC per record, its own writer thread for group commit; fsync and flock are called through `sb-alien`) and `memory-store`. `persistence` encodes the records and has the `persist-*` functions `broker.lisp` calls at every mutation, plus loading and snapshots.
+- **`store`**, **`persistence`** and **`client-persistence`**: state across restarts. `store` holds opaque records and knows nothing about MQTT: the exported `store` protocol (four required generic functions, the rest defaulted), `file-store` (snapshot plus append-only log, CRC per record, its own writer thread for group commit; fsync and flock are called through `sb-alien`), `memory-store`, and the record encoding helpers. `persistence` encodes the broker's records and has the `persist-*` functions `broker.lisp` calls at every mutation, plus loading and snapshots. `client-persistence` does the same for a client's `:session-store`.
 
 ### Transport and TLS backends
 
@@ -92,6 +92,8 @@ One accept thread per listener, a reader and a writer thread per connection, and
 - Message bodies are shared: `stored-message-refs` counts stored references (deliveries with an id, retained entries, a session's `logged-will`). Never mutate a stored message that has an id; `publish-will` copies the will for that reason.
 - Times in records are universal times (`put-time`/`get-time`); monotonic `(now)` values do not survive a restart.
 - A session that has ended (`session-ended`) records nothing more: a connection being taken over can still run handlers against it.
+- Snapshots capture values under the lock and encode them later (`snapshot-records` returns a function): capture anything mutable (delivery state, a message's current id) into the closure, never read it at encode time.
+- Client: a publish is sent only after its record is durable (state `:storing` until then), PUBREL only after the `:pubrel` record, and PUBREC only after the inbound QoS 2 id. These waits happen without the client lock. Only an acknowledgement, a lost session or a clean start removes a stored publish (`forget-op`); a connection failure does not, and `restore-stored-ops` brings it back at the next `connect`.
 
 ## Tests
 

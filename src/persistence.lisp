@@ -44,64 +44,12 @@
 (defconstant +rec-retain+ 13)          ; topic message-id
 (defconstant +rec-retain-delete+ 14)   ; topic
 
-(defun put-uint (buf n)
-  "An unsigned integer of any size, seven bits per byte, low bits first."
-  (loop
-    (let ((b (logand n #x7F)))
-      (setf n (ash n -7))
-      (if (plusp n)
-          (put-u8 buf (logior b #x80))
-          (return (put-u8 buf b))))))
-
-(defun get-uint (ib)
-  (let ((value 0) (shift 0))
-    (loop
-      (when (> shift 63) (malformed "store integer too long"))
-      (let ((b (get-u8 ib "store integer")))
-        (setf value (logior value (ash (logand b #x7F) shift)))
-        (incf shift 7)
-        (when (< b #x80) (return value))))))
-
-(defun put-blob (buf octets)
-  (put-uint buf (length octets))
-  (let* ((start (fill-pointer buf))
-         (end (+ start (length octets))))
-    (when (< (array-dimension buf 0) end)
-      (setf buf (adjust-array buf (max end (* 2 (array-dimension buf 0))))))
-    (setf (fill-pointer buf) end)
-    (replace buf octets :start1 start)
-    buf))
-
-(defun get-blob (ib)
-  (get-octets ib (get-uint ib) "store data"))
-
-(defun put-opt-string (buf string)
-  (if string
-      (progn (put-u8 buf 1) (put-string buf string))
-      (put-u8 buf 0)))
-
-(defun get-opt-string (ib)
-  (if (zerop (get-u8 ib)) nil (get-string ib)))
-
-(defun put-time (buf mono)
-  "A monotonic time as a universal time, 0 for NIL."
-  (put-uint buf (if mono (max 1 (+ (get-universal-time) (round (- mono (now))))) 0)))
-
-(defun get-time (ib)
-  "A universal time as a monotonic time, NIL for 0."
-  (let ((u (get-uint ib)))
-    (if (zerop u) nil (+ (now) (- u (get-universal-time))))))
-
-(defmacro record ((buf type) &body body)
-  `(let ((,buf (make-obuf 64)))
-     (put-u8 ,buf ,type)
-     ,@body
-     (obuf-octets ,buf)))
-
-(defun message-record (stored)
+(defun message-record (stored &optional (id (stored-message-id stored)))
+  "STORED's record. Its message, expiry and origin never change once it has
+an id, so a snapshot may encode it later, given the id it had."
   (let ((msg (stored-message-message stored)))
     (record (b +rec-message+)
-      (put-uint b (stored-message-id stored))
+      (put-uint b id)
       (put-string b (message-topic msg))
       (put-blob b (message-payload msg))
       (put-u8 b (message-qos msg))
@@ -110,21 +58,33 @@
       (put-time b (stored-message-expires-at stored))
       (put-opt-string b (stored-message-origin stored)))))
 
-(defun session-record (session)
-  (record (b +rec-session+)
-    (put-string b (session-client-id session))
-    (put-uint b (session-expiry-interval session))
-    (put-u8 b (if (session-connection session) 1 0))
-    (put-time b (session-expires-at session))
-    (let ((will (session-logged-will session)))
-      (put-uint b (if will (stored-message-id will) 0)))
-    (put-uint b (session-will-delay session))
-    (put-time b (session-will-at session))))
+(defun session-fields (session)
+  "SESSION's recorded fields, as arguments for %SESSION-RECORD."
+  (let ((will (session-logged-will session)))
+    (list (session-client-id session) (session-expiry-interval session)
+          (and (session-connection session) t) (session-expires-at session)
+          (if will (stored-message-id will) 0)
+          (session-will-delay session) (session-will-at session))))
 
-(defun subscription-record (session key entry)
+(defun %session-record (client-id expiry-interval connected expires-at will-id
+                        will-delay will-at)
+  (record (b +rec-session+)
+    (put-string b client-id)
+    (put-uint b expiry-interval)
+    (put-u8 b (if connected 1 0))
+    (put-time b expires-at)
+    (put-uint b will-id)
+    (put-uint b will-delay)
+    (put-time b will-at)))
+
+(defun session-record (session)
+  (apply #'%session-record (session-fields session)))
+
+(defun subscription-record (client-id key entry)
+  "Sub-entries are replaced, never changed, so a snapshot may encode one later."
   (let ((s (sub-entry-subscription entry)))
     (record (b +rec-subscribe+)
-      (put-string b (session-client-id session))
+      (put-string b client-id)
       (put-string b key)
       (put-string b (sub-entry-filter entry))
       (put-u8 b (logior (subscription-qos s)
@@ -134,21 +94,29 @@
       (put-opt-string b (sub-entry-share-name entry))
       (put-uint b (or (sub-entry-identifier entry) 0)))))
 
-(defun delivery-record (session d)
+(defun %delivery-record (client-id id message-id qos retain sub-ids)
   (record (b +rec-delivery+)
-    (put-string b (session-client-id session))
-    (put-uint b (delivery-id d))
-    (put-uint b (stored-message-id (delivery-stored d)))
-    (put-u8 b (delivery-qos d))
-    (put-u8 b (if (delivery-retain d) 1 0))
-    (put-uint b (length (delivery-sub-ids d)))
-    (dolist (id (delivery-sub-ids d)) (put-uint b id))))
+    (put-string b client-id)
+    (put-uint b id)
+    (put-uint b message-id)
+    (put-u8 b qos)
+    (put-u8 b (if retain 1 0))
+    (put-uint b (length sub-ids))
+    (dolist (sub-id sub-ids) (put-uint b sub-id))))
+
+(defun delivery-record (session d)
+  (%delivery-record (session-client-id session) (delivery-id d)
+                    (stored-message-id (delivery-stored d))
+                    (delivery-qos d) (delivery-retain d) (delivery-sub-ids d)))
+
+(defun %delivery-sent-record (id packet-id seq)
+  (record (b +rec-delivery-sent+)
+    (put-uint b id)
+    (put-uint b packet-id)
+    (put-uint b seq)))
 
 (defun delivery-sent-record (d)
-  (record (b +rec-delivery-sent+)
-    (put-uint b (delivery-id d))
-    (put-uint b (delivery-packet-id d))
-    (put-uint b (delivery-seq d))))
+  (%delivery-sent-record (delivery-id d) (delivery-packet-id d) (delivery-seq d)))
 
 (defun id-record (type id)
   (record (b type) (put-uint b id)))
@@ -158,10 +126,10 @@
     (put-string b client-id)
     (when packet-id (put-uint b packet-id))))
 
-(defun retain-record (topic stored)
+(defun retain-record (topic message-id)
   (record (b +rec-retain+)
     (put-string b topic)
-    (put-uint b (stored-message-id stored))))
+    (put-uint b message-id)))
 
 (defun topic-record (type topic)
   (record (b type) (put-string b topic)))
@@ -235,7 +203,7 @@ end with their connection are recorded only for their will."
 
 (defun persist-subscription (broker session key entry)
   (when (session-persistent-p broker session)
-    (persist broker (subscription-record session key entry))))
+    (persist broker (subscription-record (session-client-id session) key entry))))
 
 (defun persist-unsubscription (broker session key)
   (when (session-logged-p broker session)
@@ -284,54 +252,73 @@ end with their connection are recorded only for their will."
     (when (and (broker-store broker) (not (sys-topic-p topic)))
       (cond (stored
              (message-ref broker stored)
-             (persist broker (retain-record topic stored)))
+             (persist broker (retain-record topic (stored-message-id stored))))
             (old
              (persist broker (topic-record +rec-retain-delete+ topic))))
       (message-unref broker old))))
 
 ;;; ------------------------------------------------------------------
-;;; Snapshot: the whole state as records (broker lock held)
+;;; Snapshot: the whole state as records. Under the broker lock only the
+;;; values each record needs are captured; encoding them (copying payloads,
+;;; computing checksums) happens when the store calls the returned function,
+;;; on its own thread for a file store, so compaction does not hold up
+;;; traffic for long.
 
 (defun snapshot-records (broker)
+  "A function returning the records of BROKER's current kept state. Broker
+lock held."
   (let ((out '())
         (written (make-hash-table)))
-    (labels ((emit (record) (push record out))
-             (emit-message (stored)
-               (let ((id (stored-message-id stored)))
-                 (unless (gethash id written)
-                   (setf (gethash id written) t)
-                   (emit (message-record stored)))))
-             (emit-delivery (session d)
-               (when (delivery-id d)
-                 (emit-message (delivery-stored d))
-                 (emit (delivery-record session d))
-                 (when (delivery-packet-id d)
-                   (emit (delivery-sent-record d))
-                   (when (eq (delivery-state d) :pubrel)
-                     (emit (id-record +rec-delivery-pubrel+ (delivery-id d))))))))
-      (loop for s being the hash-values of (broker-sessions broker)
-            when (and (session-logged s) (not (session-ended s)))
-              do (let ((will (session-logged-will s)))
-                   (when will (emit-message will)))
-                 (emit (session-record s))
-                 (when (plusp (session-expiry-interval s))
-                   (maphash (lambda (key entry) (emit (subscription-record s key entry)))
-                            (session-subscriptions s))
-                   (maphash (lambda (packet-id v)
-                              (declare (ignore v))
-                              (emit (client-id-record +rec-qos2+ (session-client-id s)
-                                                      packet-id)))
-                            (session-inbound-qos2 s)))
-                 (loop for d being the hash-values of (session-inflight s)
-                       do (emit-delivery s d))
-                 (loop for cell on (fifo-head (session-pending s))
-                       do (emit-delivery s (car cell))))
-      (maphash (lambda (topic stored)
-                 (when (and (stored-message-id stored) (not (sys-topic-p topic)))
-                   (emit-message stored)
-                   (emit (retain-record topic stored))))
-               (broker-retained broker)))
-    (nreverse out)))
+    (macrolet ((emit (form) `(push (lambda () ,form) out)))
+      (labels ((emit-message (stored)
+                 (let ((id (stored-message-id stored)))
+                   (unless (gethash id written)
+                     (setf (gethash id written) t)
+                     (emit (message-record stored id)))))
+               (emit-delivery (client-id d)
+                 (let ((id (delivery-id d))
+                       (stored (delivery-stored d))
+                       (qos (delivery-qos d))
+                       (retain (delivery-retain d))
+                       (sub-ids (delivery-sub-ids d))
+                       (packet-id (delivery-packet-id d))
+                       (seq (delivery-seq d))
+                       (pubrel (eq (delivery-state d) :pubrel)))
+                   (when id
+                     (emit-message stored)
+                     (let ((message-id (stored-message-id stored)))
+                       (emit (%delivery-record client-id id message-id qos retain sub-ids)))
+                     (when packet-id
+                       (emit (%delivery-sent-record id packet-id seq))
+                       (when pubrel
+                         (emit (id-record +rec-delivery-pubrel+ id))))))))
+        (loop for s being the hash-values of (broker-sessions broker)
+              when (and (session-logged s) (not (session-ended s)))
+                do (let ((client-id (session-client-id s))
+                         (will (session-logged-will s))
+                         (fields (session-fields s)))
+                     (when will (emit-message will))
+                     (emit (apply #'%session-record fields))
+                     (when (plusp (session-expiry-interval s))
+                       (maphash (lambda (key entry)
+                                  (emit (subscription-record client-id key entry)))
+                                (session-subscriptions s))
+                       (maphash (lambda (packet-id v)
+                                  (declare (ignore v))
+                                  (emit (client-id-record +rec-qos2+ client-id packet-id)))
+                                (session-inbound-qos2 s)))
+                     (loop for d being the hash-values of (session-inflight s)
+                           do (emit-delivery client-id d))
+                     (loop for cell on (fifo-head (session-pending s))
+                           do (emit-delivery client-id (car cell)))))
+        (maphash (lambda (topic stored)
+                   (let ((id (stored-message-id stored)))
+                     (when (and id (not (sys-topic-p topic)))
+                       (emit-message stored)
+                       (emit (retain-record topic id)))))
+                 (broker-retained broker))))
+    (let ((thunks (nreverse out)))
+      (lambda () (mapcar #'funcall thunks)))))
 
 (defun compact-store (broker)
   "Replace the store's contents with a snapshot if it has grown. Broker lock
@@ -342,13 +329,6 @@ held."
 
 ;;; ------------------------------------------------------------------
 ;;; Loading (broker lock held, before the broker starts serving)
-
-(defmacro record-case (type &body clauses)
-  (let ((v (gensym)))
-    `(let ((,v ,type))
-       (cond ,@(loop for (constant . body) in clauses
-                     collect `((eql ,v ,constant) ,@body))
-             (t (malformed "unknown store record type ~d" ,v))))))
 
 (defun load-broker-state (broker records)
   "Rebuild sessions, subscriptions and retained messages from RECORDS."

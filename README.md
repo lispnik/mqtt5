@@ -104,6 +104,32 @@ original order. If it did not, publishes that were already sent fail with
 `session-lost`, as MQTT-3.2.2-5 requires, and subscriptions are re-sent
 (`:resubscribe t`, the default).
 
+A client's own half of the session can survive a restart of its process too
+(4.1). Give it a store, `make-file-store` or `make-memory-store` as for the
+broker (see Persistence), with one directory per client:
+
+```lisp
+(mqtt5:make-client :host "broker" :client-id "plant-7"
+                   :clean-start nil :session-expiry-interval 3600
+                   :session-store (mqtt5:make-file-store "/var/lib/plant-7/"))
+```
+
+`connect` opens the store and `disconnect` closes it. The store keeps:
+
+- QoS 1/2 publishes not yet acknowledged, with their packet identifiers,
+  state and order;
+- the QoS 2 packet identifiers received but not yet released;
+- an identifier the server assigned, which is reused when `:client-id` is
+  empty.
+
+A client created later on the same store resends the unfinished publishes when
+it connects, and recognises a QoS 2 message the server resends as a duplicate.
+Nobody waits for those publishes; they finish when the server acknowledges
+them. A QoS 1/2 `publish` returns (or, with `:wait nil`, hands back its
+operation) only once its record is durable. A clean start discards the stored
+state, as MQTT 3.1.2.4 requires. Losing the connection does not: an operation
+that failed with `connection-lost` is still sent at the next `connect`.
+
 Reconnection backs off exponentially, with jitter so that clients dropped
 together do not return together. A DISCONNECT or CONNACK carrying a Server
 Reference (`#x9C`/`#x9D`, 4.11) is followed at once, with the same hop limit as
@@ -399,9 +425,10 @@ Its own thread writes the log, so concurrent acknowledgements share one fsync.
 | `:none` | the write to the OS; fsync on close | broker crash |
 
 When the log outgrows `:compact-size` (default 64 MiB) and twice the snapshot,
-the broker writes a new snapshot and deletes the old files. The snapshot is
-built while the broker lock is held, so a very large state pauses traffic
-briefly. On load, a record cut short or corrupted by a crash ends the log
+the broker writes a new snapshot and deletes the old files. While holding its
+lock, the broker only collects what the snapshot refers to; the store's thread
+does the encoding and writing, so compaction pauses traffic only for a walk
+over the sessions. On load, a record cut short or corrupted by a crash ends the log
 with a warning; a corrupt snapshot stops the broker from starting. A lock on
 the directory stops two brokers from sharing it. The lock is released when
 the process dies, so a crash never leaves the directory locked.
@@ -425,6 +452,28 @@ with `#x80` (Unspecified error) because it can no longer keep them.
 `make-memory-store` keeps the records in memory. Passing it to a new broker
 in the same process starts that broker with the state of a stopped one, which
 is useful in tests.
+
+Other storage (a database, say) plugs in as a subclass of `mqtt5:store`. A
+store holds opaque records, octet vectors that the broker or client encodes. It
+must implement four generic functions:
+
+| Function | Does |
+| --- | --- |
+| `store-open` | Claim the store; return its records, oldest first |
+| `store-append` | Add a record; return a log sequence number (LSN). Must not block: the caller holds its lock |
+| `store-replace` | Make the given records the whole contents. They come as a list, or as a function returning one that may be called later on another thread. Records appended afterwards follow them |
+| `store-close` | Make everything durable and release the store |
+
+Five more have defaults suitable for a store whose `store-append` is durable
+when it returns, and can be overridden for one that writes in the background:
+
+| Function | Default |
+| --- | --- |
+| `store-start` | Does nothing. Called after loading, with a function to call if the store fails |
+| `store-pending-lsn` | `nil`. The latest LSN not yet durable |
+| `store-wait` | `t`. Waits for an LSN to be durable; returns `nil` if the store failed |
+| `store-compact-wanted-p` | `nil`. True asks for a `store-replace` with a snapshot |
+| `store-failed` | `nil`. The condition the store failed with |
 
 ## Logging
 
@@ -533,7 +582,7 @@ unmasked frame, or that does not finish the handshake within
 
 ## Tests
 
-`make test` runs 947 checks:
+`make test` runs 992 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.
@@ -545,9 +594,11 @@ unmasked frame, or that does not finish the handshake within
 - **WebSocket:** the handshake and framing rules, ws and wss with both TLS
   backends, and frames arriving in short reads.
 - **Interoperability:** with Eclipse Mosquitto, over TCP, TLS and WebSocket.
-- **Persistence:** restarts with both stores and all sync modes, torn logs,
-  compaction, and a broker process killed with `kill -9` while clients
-  publish. Random traffic is also replayed to check that loading the store
+- **Persistence:** restarts with both stores, all sync modes and a custom
+  store, torn logs, compaction, and a broker process killed with `kill -9`
+  while clients publish. Client session stores are tested against a scripted
+  server: resends, QoS 2 in both directions, a lost session, clean start and
+  an assigned identifier. Random traffic is also replayed to check that loading the store
   reproduces the live state.
 
 The TLS tests need `openssl` and the interop tests need `mosquitto`,
