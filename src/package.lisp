@@ -36,6 +36,7 @@
    #:connection-refused
    #:connection-lost
    #:websocket-handshake-failed
+   #:proxy-error
    #:disconnected-by-server
    #:not-connected
    #:mqtt-timeout
@@ -109,6 +110,8 @@
    #:client-session-present
    #:client-connack-properties
    #:client-server-property
+   #:client-current-server
+   #:make-proxy
    ;; Broker
    #:broker
    #:make-broker

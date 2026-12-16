@@ -166,6 +166,75 @@ The client also handles:
 - Disconnects: `disconnect` takes a reason code and can change the session
   expiry.
 
+### Several servers
+
+`:servers` replaces `:host`, `:port` and `:url` with a list of servers to try
+in turn. Each entry is a URL as for `:url`, a list `(host [port])`, or a plist
+with `:host`, `:port`, `:tls`, `:websocket`, `:proxy`, `:username` and
+`:password`. The client's own `:tls`, `:websocket` and `:proxy` are the
+defaults for entries that leave them out; a URL decides TLS and WebSocket
+itself (with the client's `:tls` options for `mqtts://` and `wss://`). A user
+name and password in an entry are used for that server instead of the
+client's.
+
+```lisp
+(mqtt5:make-client :servers '("mqtts://a.example.com" "mqtts://b.example.com"
+                              ("10.0.0.7" 1883))
+                   :tls '(:ca-file "ca.crt")
+                   :client-id "plant-7" :auto-reconnect t)
+```
+
+`connect` always starts with the first server and moves on to the next when
+one cannot be reached or refuses. Only the last server's failure is
+signalled, with `retry-connect`, which tries them all again starting with the
+one that failed last. A refusal that another server would repeat (the ones
+that end auto-reconnect, above) is signalled at once.
+
+Reconnection works in rounds: each round tries the server the client was
+connected to first, since most drops are brief, then the others in list
+order, wrapping around. The backoff delay is applied between rounds, not
+between the servers of one round. `client-current-server` returns the host
+and port the client is connected to (or last tried), and the index of its
+entry in `:servers`.
+
+A Server Reference (4.11) takes the client off the list for that connection:
+on reconnection it is followed at once, ahead of the rest of the round, and on
+`connect` the `use-server-reference` restart is offered for the refusal that
+is signalled (the last server's). The servers already tried count as tried
+for the redirect loop check. A new `connect` starts from the list again, and so,
+with several servers, does the round after one that failed.
+
+### Proxies
+
+`:proxy` connects through an HTTP proxy (the CONNECT method, with Basic
+authentication) or a SOCKS5 proxy (RFC 1928, with RFC 1929 user name and
+password). TLS and the WebSocket handshake run through the tunnel, so the
+broker's certificate is still verified against the broker's host name.
+
+```lisp
+(mqtt5:make-client :host "broker.example.com" :tls t
+                   :proxy "http://user:secret@proxy.corp:3128")
+(mqtt5:make-client :host "broker.example.com"
+                   :proxy "socks5h://127.0.0.1:9050")   ; the proxy resolves the name
+(mqtt5:make-client :host "broker.example.com"
+                   :proxy (mqtt5:make-proxy :type :socks5 :host "proxy" :port 1080
+                                            :username "u" :password "p"))
+```
+
+The URL schemes are `http://` (default port 8080), `socks5://` (the client
+resolves the broker's host name and sends the address) and `socks5h://` (the
+proxy resolves it, for names only the proxy can see). `:proxy` also takes the
+result of `make-proxy`, or a plist of its arguments: `:type` (`:http`,
+`:socks5` or `:socks5h`), `:host`, `:port`, `:username` and `:password`. `:connect-timeout` bounds connecting
+to the proxy and, separately, its handshake. A refusal, failed authentication
+or a proxy that cannot reach the broker signals `proxy-error`; auto-reconnect
+treats it as any other failed connection.
+
+Environment variables are read only when asked for: `:proxy :environment`
+uses `ALL_PROXY` (or `all_proxy`; a URL as above, `http://` if it has no
+scheme) unless `NO_PROXY` (or `no_proxy`, a comma-separated list of host
+names and domain suffixes, or `*`) names the broker's host.
+
 ### Restarts
 
 Some client errors have restarts, so a handler (or you, in the debugger) can
@@ -179,7 +248,7 @@ condition, so it can be passed straight to `handler-bind`:
 | `publish` above the server's maximum QoS | `operation-failed` (`#x9B`) | `downgrade-qos` |
 | `publish` with retain the server does not support | `operation-failed` (`#x9A`) | `publish-without-retain` |
 | `publish` with a property it may not send | `invalid-publish-property` | `drop-property` |
-| `connect`, any error | | `retry-connect` |
+| `connect`, any error (with `:servers`, the last server's) | | `retry-connect` |
 | `connect` refused with `#x9C`/`#x9D` and a Server Reference | `connection-refused` | `use-server-reference` |
 
 ```lisp
@@ -785,7 +854,9 @@ client.
   rules.
 - **Topics:** matching, including the `$` rules, and the subscription trie.
 - **Broker features:** end to end through the client and through raw sockets.
-- **Client edge cases:** scripted with a fake server.
+- **Client edge cases:** scripted with a fake server, server lists and
+  failover, and HTTP CONNECT and SOCKS5 proxies (written in the tests) with
+  and without authentication, over TCP, TLS and WebSocket.
 - **TLS:** both backends on both sides, including mutual TLS, a rogue CA,
   host-name mismatch, concurrent traffic on one connection, and certificates
   reloaded on a running listener.
