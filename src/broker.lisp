@@ -189,8 +189,16 @@ broker lock, by connection threads, so they are words updated atomically."
                                         max-pending-connections write-timeout sys-interval)
   "Create a broker. START-BROKER opens its listeners.
 
-LISTENERS   List of listener plists: (:port P [:host H] [:tls TLS-OPTIONS]).
+LISTENERS   List of listener plists: (:port P [:host H] [:tls TLS-OPTIONS]
+            [:websocket PATH] [:allowed-origins ORIGINS] [:trust-proxy BOOL]).
             Port 0 picks a free port (see BROKER-LISTENER-PORT).
+            :WEBSOCKET is T (any path) or a path, for MQTT over WebSocket.
+            :ALLOWED-ORIGINS, a list of origins such as
+            \"https://app.example.com\" or a function of the origin, refuses
+            browsers on other sites (403); requests without an Origin header
+            are not from browsers and are allowed.
+            :TRUST-PROXY takes the client's address from the last
+            X-Forwarded-For entry, for a listener behind a reverse proxy.
 RECEIVE-MAXIMUM, MAXIMUM-QOS, RETAIN-AVAILABLE, MAXIMUM-PACKET-SIZE,
 TOPIC-ALIAS-MAXIMUM, SERVER-KEEP-ALIVE, MAXIMUM-SESSION-EXPIRY-INTERVAL,
 WILDCARD-SUBSCRIPTION-AVAILABLE, SUBSCRIPTION-IDENTIFIERS-AVAILABLE,
@@ -283,6 +291,9 @@ they may call the broker API; errors they signal are logged."
    (peer-port :initform nil :accessor conn-peer-port)
    (peer-certificate :initform nil :accessor conn-peer-certificate)
    (connected-at :initform nil :accessor conn-connected-at)
+   ;; From the WebSocket opening handshake, if any.
+   (websocket-target :initform nil :accessor conn-websocket-target)
+   (websocket-headers :initform nil :accessor conn-websocket-headers)
    ;; Token bucket for MAX-PUBLISH-RATE: tokens left, and when last refilled.
    (publish-tokens :initform nil :accessor conn-publish-tokens)
    (publish-tokens-at :initform 0 :accessor conn-publish-tokens-at)
@@ -303,6 +314,19 @@ they may call the broker API; errors they signal are logged."
 (defun connection-peer-certificate (connection)
   "The client's TLS certificate as a PEER-CERTIFICATE, or NIL."
   (conn-peer-certificate connection))
+(defun connection-websocket-target (connection)
+  "For a client connected over WebSocket, the request target of its opening
+handshake: the path and any query string, as in \"/mqtt?token=abc\". NIL for
+other clients."
+  (conn-websocket-target connection))
+(defun connection-websocket-headers (connection)
+  "For a client connected over WebSocket, the headers of its opening
+handshake as an alist of (lowercase-name . value); repeated headers are
+joined with commas."
+  (conn-websocket-headers connection))
+(defun connection-websocket-header (connection name)
+  "The value of the opening handshake's header NAME (any case), or NIL."
+  (cdr (assoc name (conn-websocket-headers connection) :test #'string-equal)))
 (defun connection-connected-at (connection)
   "When the client's CONNECT was accepted, as a universal time, or NIL."
   (conn-connected-at connection))
@@ -1102,17 +1126,18 @@ allows short bursts."
 ;;; ------------------------------------------------------------------
 ;;; Connection threads
 
-(defun serve-connection (broker sock tls websocket)
-  "Run a connection accepted while counted as pending (RESERVE-PENDING)."
+(defun serve-connection (broker sock tls spec)
+  "Run a connection accepted while counted as pending (RESERVE-PENDING). SPEC
+is the listener's plist."
   (let ((cell (list nil)))
-    (unwind-protect (%serve-connection broker sock tls websocket cell)
+    (unwind-protect (%serve-connection broker sock tls spec cell)
       ;; Uncount it if it ended before its CONNECT was accepted.
       (with-broker-lock (broker)
         (if (car cell)
             (release-pending broker (car cell))
             (decf (broker-pending-count broker)))))))
 
-(defun %serve-connection (broker sock tls websocket cell)
+(defun %serve-connection (broker sock tls spec cell)
   (let* ((deadline (+ (now) (broker-connect-timeout broker)))
          (transport
            (handler-case
@@ -1124,22 +1149,41 @@ allows short bursts."
                (log-event :info "TLS handshake failed: ~a" e)
                (ignore-errors (usocket:socket-close sock))
                (return-from %serve-connection)))))
-    (when websocket
-      ;; The opening handshake counts against the connect timeout too.
-      (handler-case
-          (with-timeout-watchdog ((max 0.1 (- deadline (now)))
-                                  (lambda () (transport-shutdown transport)))
-            (websocket-upgrade transport :server t :path websocket))
-        (error (e)
-          (log-event :info "WebSocket handshake failed: ~a" e)
-          (transport-close transport)
-          (return-from %serve-connection))))
-    (%serve-transport broker transport deadline cell)))
+    (destructuring-bind (&key websocket allowed-origins trust-proxy &allow-other-keys) spec
+      (let ((target nil) (headers nil))
+        (when websocket
+          ;; The opening handshake counts against the connect timeout too.
+          (handler-case
+              (with-timeout-watchdog ((max 0.1 (- deadline (now)))
+                                      (lambda () (transport-shutdown transport)))
+                (multiple-value-setq (target headers)
+                  (websocket-upgrade transport :server t :path websocket
+                                               :allowed-origins allowed-origins)))
+            (error (e)
+              (log-event :info "WebSocket handshake failed: ~a" e)
+              (transport-close transport)
+              (return-from %serve-connection))))
+        (%serve-transport broker transport deadline cell
+                          :websocket-target target :websocket-headers headers
+                          :forwarded-for (and trust-proxy (forwarded-for headers)))))))
 
-(defun %serve-transport (broker transport deadline cell)
+(defun forwarded-for (headers)
+  "The client address a reverse proxy reports: the last X-Forwarded-For entry,
+the one the proxy itself added. Entries before it came from the client and
+cannot be trusted."
+  (let ((value (cdr (assoc "x-forwarded-for" headers :test #'string=))))
+    (when value
+      (let ((last (string-trim '(#\Space #\Tab)
+                               (subseq value (1+ (or (position #\, value :from-end t) -1))))))
+        (and (plusp (length last)) last)))))
+
+(defun %serve-transport (broker transport deadline cell
+                         &key websocket-target websocket-headers forwarded-for)
   (let* ((sock (transport-socket transport))
          (conn (make-instance 'broker-connection :broker broker :transport transport
                                                  :connect-deadline deadline)))
+    (setf (conn-websocket-target conn) websocket-target
+          (conn-websocket-headers conn) websocket-headers)
     (setf (car cell) conn)
     (watch-writes transport (broker-write-timeout broker))
     (setf (conn-reader-thread conn) (bt:current-thread)
@@ -1150,6 +1194,10 @@ allows short bursts."
                                           (princ-to-string addr))))
           (conn-peer-port conn) (ignore-errors (usocket:get-peer-port sock))
           (conn-peer-certificate conn) (transport-peer-certificate transport))
+    (when forwarded-for
+      ;; The socket's peer is the proxy; its port says nothing about the client.
+      (setf (conn-peer-address conn) forwarded-for
+            (conn-peer-port conn) nil))
     (with-broker-lock (broker)
       (unless (broker-running broker)
         (transport-close transport)
@@ -1223,7 +1271,7 @@ are already; then return NIL, logging at most once a second."
             nil)
           (progn (incf (broker-pending-count broker)) t)))))
 
-(defun accept-loop (broker listener tls websocket)
+(defun accept-loop (broker listener tls spec)
   (loop while (broker-running broker)
         do (handler-case
                (when (usocket:wait-for-input listener :timeout 0.25 :ready-only t)
@@ -1239,7 +1287,7 @@ are already; then return NIL, logging at most once a second."
                                                      (decf (broker-pending-count broker)))
                                                    (ignore-errors (usocket:socket-close sock)))))
                              (spawn "mqtt5 broker connection"
-                                    (lambda () (serve-connection broker sock tls websocket)))))
+                                    (lambda () (serve-connection broker sock tls spec)))))
                          (progn (count-stat broker connections-rejected)
                                 (ignore-errors (usocket:socket-close sock)))))))
              (error (e)
@@ -1306,13 +1354,16 @@ lock held."
                           (declare (ignore e))
                           (ignore-errors (stop-broker broker)))))
     (dolist (spec (broker-listener-specs broker))
-      (destructuring-bind (&key (host "0.0.0.0") (port 1883) tls websocket) spec
+      (destructuring-bind (&key (host "0.0.0.0") (port 1883) tls websocket allowed-origins
+                             trust-proxy)
+          spec
+        (declare (ignore allowed-origins trust-proxy))  ; read by SERVE-CONNECTION
         (let* ((tls (and tls (ensure-tls-options tls)))
                (listener (open-listener host port)))
           (when tls (find-tls-backend (tls-options-backend tls)))
           (push (list listener spec) (broker-listeners broker))
           (push (spawn (format nil "mqtt5 broker accept ~d" (listener-port listener))
-                       (lambda () (accept-loop broker listener tls websocket)))
+                       (lambda () (accept-loop broker listener tls spec)))
                 (broker-threads broker))
           (log-event :info "listening on ~a:~d~:[~; (TLS)~]~:[~; (WebSocket)~]"
                      host (listener-port listener) tls websocket))))

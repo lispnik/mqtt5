@@ -175,10 +175,10 @@ presented none.")
                                 :tls-backend backend
                                 :peer (socket-peer-string sock)))))
 
-(defun open-transport (host port &key tls (connect-timeout 30) websocket)
+(defun open-transport (host port &key tls (connect-timeout 30) websocket websocket-headers)
   "Connect to HOST:PORT, with TLS if TLS is true (T, a TLS-OPTIONS, or a plist
 of MAKE-TLS-OPTIONS arguments). WEBSOCKET, a request path, carries MQTT over
-WebSocket (section 6)."
+WebSocket (section 6), with WEBSOCKET-HEADERS added to the handshake."
   ;; :CONNECTION-TIMEOUT, not :TIMEOUT: usocket also makes :TIMEOUT the
   ;; stream's read timeout, which would drop any connection idle for longer
   ;; than CONNECT-TIMEOUT even though keep alive is what bounds idleness.
@@ -200,7 +200,8 @@ WebSocket (section 6)."
                                      (lambda ()
                                        (ignore-errors (usocket:socket-shutdown sock :io))))
                (funcall 'websocket-upgrade transport :host host :port port
-                                                    :path websocket :tls tls)))
+                                                    :path websocket :tls tls
+                                                    :headers websocket-headers)))
            (setf ok t)
            transport)
       (unless ok (ignore-errors (usocket:socket-close sock))))))

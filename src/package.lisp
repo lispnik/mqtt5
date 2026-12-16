@@ -136,6 +136,9 @@
    #:connection-peer-port
    #:connection-peer-certificate
    #:connection-connected-at
+   #:connection-websocket-target
+   #:connection-websocket-headers
+   #:connection-websocket-header
    #:peer-certificate
    #:peer-certificate-common-names
    #:peer-certificate-fingerprint))

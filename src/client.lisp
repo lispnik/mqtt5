@@ -37,6 +37,8 @@
    (port :initarg :port :initform nil :reader client-port)
    (tls :initarg :tls :initform nil :reader client-tls)
    (websocket :initarg :websocket :initform nil :reader client-websocket)
+   (websocket-headers :initarg :websocket-headers :initform nil
+                      :reader client-websocket-headers)
    (client-id :initarg :client-id :initform "" :accessor client-client-id)
    (clean-start :initarg :clean-start :initform t :reader client-clean-start)
    (keep-alive :initarg :keep-alive :initform 60 :reader client-keep-alive)
@@ -137,7 +139,8 @@
                                         auth-handler on-message on-connect on-disconnect
                                         auto-reconnect reconnect-delay max-reconnect-delay
                                         resubscribe connect-timeout operation-timeout
-                                        max-queued-messages write-timeout websocket)
+                                        max-queued-messages write-timeout websocket
+                                        websocket-headers url)
   "Create an MQTT v5 client. Nothing happens on the network until CONNECT.
 
 HOST, PORT        Broker address. PORT defaults to 1883, or 8883 with TLS; with
@@ -145,6 +148,13 @@ HOST, PORT        Broker address. PORT defaults to 1883, or 8883 with TLS; with
 TLS               NIL, T, a TLS-OPTIONS, or a plist of MAKE-TLS-OPTIONS arguments.
 WEBSOCKET         Connect over WebSocket (MQTT section 6): T for the path
                   \"/mqtt\", or a path string. With TLS, this is wss.
+WEBSOCKET-HEADERS  Extra headers for the WebSocket opening handshake, an
+                  alist of (name . value), such as an Authorization header.
+URL               mqtt://, mqtts://, ws:// or wss://, with an optional
+                  user:password@, :port and (WebSocket) path. Sets HOST, PORT,
+                  TLS, WEBSOCKET, USERNAME and PASSWORD unless they are given
+                  explicitly. For wss://, TLS defaults to T (verify the server
+                  against the system store); pass :TLS to configure it.
 CLIENT-ID         String; empty asks the server to assign one.
 CLEAN-START       Discard any existing session at the server (default T).
 KEEP-ALIVE        Seconds; 0 disables keep alive.
@@ -192,7 +202,77 @@ WRITE-TIMEOUT     Seconds a send may make no progress before the connection is
                    on-connect on-disconnect auto-reconnect reconnect-delay
                    max-reconnect-delay resubscribe connect-timeout operation-timeout
                    max-queued-messages write-timeout websocket))
-  (apply #'make-instance 'client initargs))
+  (loop for (name . value) in websocket-headers do (check-header name value))
+  ;; Explicit arguments come first, so they win over what the URL says.
+  (apply #'make-instance 'client
+         (append (loop for (k v) on initargs by #'cddr unless (eq k :url) append (list k v))
+                 (and url (parse-mqtt-url url)))))
+
+(defun percent-decode (string)
+  (with-output-to-string (out)
+    (loop with i = 0
+          while (< i (length string))
+          do (let ((c (char string i)))
+               (if (and (char= c #\%) (<= (+ i 3) (length string))
+                        (digit-char-p (char string (+ i 1)) 16)
+                        (digit-char-p (char string (+ i 2)) 16))
+                   (progn (write-char (code-char (parse-integer string :start (+ i 1)
+                                                                       :end (+ i 3) :radix 16))
+                                      out)
+                          (incf i 3))
+                   (progn (write-char c out) (incf i)))))))
+
+(defun parse-mqtt-url (url)
+  "MAKE-CLIENT arguments for URL: mqtt://, mqtts:// (TLS), ws:// or wss://
+(WebSocket, path /mqtt unless the URL gives one), with an optional
+user:password@ and :port. IPv6 addresses go in brackets."
+  (flet ((bad (why) (error 'mqtt-error :message (format nil "bad MQTT URL ~s: ~a" url why))))
+    (let* ((sep (or (search "://" url) (bad "no scheme")))
+           (scheme (string-downcase (subseq url 0 sep)))
+           (rest (subseq url (+ sep 3)))
+           (slash (position #\/ rest))
+           (authority (subseq rest 0 slash))
+           (path (and slash (subseq rest slash)))
+           (at (position #\@ authority :from-end t))
+           (userinfo (and at (subseq authority 0 at)))
+           (hostport (if at (subseq authority (1+ at)) authority))
+           (host nil) (port nil) (args '()))
+      (unless (member scheme '("mqtt" "mqtts" "ws" "wss") :test #'string=)
+        (bad "scheme must be mqtt, mqtts, ws or wss"))
+      ;; Host, bracketed for IPv6, then an optional port.
+      (let ((port-start
+              (if (and (plusp (length hostport)) (char= (char hostport 0) #\[))
+                  (let ((close (or (position #\] hostport) (bad "unclosed ["))))
+                    (setf host (subseq hostport 1 close))
+                    (and (< (1+ close) (length hostport))
+                         (if (char= (char hostport (1+ close)) #\:)
+                             (+ close 2)
+                             (bad "junk after ]"))))
+                  (let ((colon (position #\: hostport)))
+                    (setf host (subseq hostport 0 colon))
+                    (and colon (1+ colon))))))
+        (when port-start
+          (let ((digits (subseq hostport port-start)))
+            (unless (and (plusp (length digits)) (every #'digit-char-p digits)
+                         (<= 1 (parse-integer digits) 65535))
+              (bad "bad port"))
+            (setf port (parse-integer digits)))))
+      (when (zerop (length host)) (bad "no host"))
+      (when (and path (member scheme '("mqtt" "mqtts") :test #'string=)
+                 (string/= path "/"))
+        (bad "mqtt:// and mqtts:// URLs have no path"))
+      (setf args (list :host host))
+      (when port (setf args (list* :port port args)))
+      (when (member scheme '("mqtts" "wss") :test #'string=)
+        (setf args (list* :tls t args)))
+      (when (member scheme '("ws" "wss") :test #'string=)
+        (setf args (list* :websocket (if (and path (string/= path "")) path "/mqtt") args)))
+      (when userinfo
+        (let ((colon (position #\: userinfo)))
+          (setf args (list* :username (percent-decode (subseq userinfo 0 colon)) args))
+          (when colon
+            (setf args (list* :password (percent-decode (subseq userinfo (1+ colon))) args)))))
+      args)))
 
 (defun client-effective-port (client)
   (or (client-port client)
@@ -422,7 +502,9 @@ the lock held."
                                                  (client-effective-port client)
                                                  :tls (client-tls client)
                                                  :connect-timeout (client-connect-timeout client)
-                                                 :websocket (client-websocket-path client))
+                                                 :websocket (client-websocket-path client)
+                                                 :websocket-headers
+                                                 (client-websocket-headers client))
                                  (client-write-timeout client)))
          (clean-start (if reconnect nil (client-clean-start client)))
          (connack nil)

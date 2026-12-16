@@ -146,9 +146,20 @@ of (lowercase-name . value); repeated headers are joined with commas."
     (write-sequence (map 'octets #'char-code text) stream)
     (finish-output stream)))
 
-(defun websocket-server-handshake (stream &key path)
+(defun origin-allowed-p (origin allowed)
+  "ALLOWED is NIL (any origin), a list of origins (compared without regard to
+case), or a function of the origin. A request without an Origin header is not
+from a browser and is always allowed."
+  (cond ((null allowed) t)
+        ((null origin) t)
+        ((functionp allowed) (funcall allowed origin))
+        (t (member origin allowed :test #'string-equal))))
+
+(defun websocket-server-handshake (stream &key path allowed-origins)
   "Answer a client's opening handshake on STREAM. PATH, if a string, is the
-only request path accepted. Signals WEBSOCKET-HANDSHAKE-FAILED, after an HTTP
+only request path accepted; ALLOWED-ORIGINS is as for ORIGIN-ALLOWED-P.
+Returns the request target (path and query) and the request headers, an alist
+of (lowercase-name . value). Signals WEBSOCKET-HANDSHAKE-FAILED, after an HTTP
 error response, if the request is not a WebSocket upgrade we accept."
   (multiple-value-bind (request headers) (read-http-head stream)
     (flet ((refuse (status reason &optional extra)
@@ -171,6 +182,11 @@ error response, if the request is not a WebSocket upgrade we accept."
           (refuse "400 Bad Request" "not an HTTP/1.1 GET"))
         (when (and (stringp path) (string/= path target-path))
           (refuse "404 Not Found" (format nil "no WebSocket endpoint at ~a" target-path)))
+        ;; A browser always sends Origin; refusing others stops pages on
+        ;; other sites from using a visitor's browser to reach the broker
+        ;; (cross-site WebSocket hijacking).
+        (unless (origin-allowed-p (header headers "origin") allowed-origins)
+          (refuse "403 Forbidden" (format nil "origin ~a not allowed" (header headers "origin"))))
         (unless (and (member "websocket" (header-tokens headers "upgrade") :test #'string=)
                      (member "upgrade" (header-tokens headers "connection") :test #'string=)
                      key)
@@ -187,21 +203,45 @@ error response, if the request is not a WebSocket upgrade we accept."
                                  (list (cons "Sec-WebSocket-Accept"
                                              (websocket-accept-key key)))
                                  (when protocols '(("Sec-WebSocket-Protocol" . "mqtt")))))
-        target-path))))
+        (values target headers)))))
 
-(defun websocket-client-handshake (stream host port path tls)
-  "Perform the opening handshake as a client. Signals
-WEBSOCKET-HANDSHAKE-FAILED if the server does not accept it."
-  (let ((key (base64-encode (random-octets 16))))
+(defparameter +reserved-websocket-headers+
+  '("host" "upgrade" "connection" "sec-websocket-key" "sec-websocket-version"
+    "sec-websocket-protocol" "sec-websocket-extensions")
+  "Headers the handshake sets itself.")
+
+(defun check-header (name value)
+  "Refuse a header that would break the request: a CR or LF anywhere (header
+injection), a name that is empty or has a colon or space, or one the
+handshake sets itself."
+  (flet ((bad (what) (error 'mqtt-error :message (format nil "invalid WebSocket header ~a: ~s"
+                                                           what (cons name value)))))
+    (unless (and (stringp name) (stringp value)) (bad "(not strings)"))
+    (when (or (zerop (length name)) (find-if (lambda (c) (member c '(#\: #\Space #\Tab))) name))
+      (bad "name"))
+    (when (find-if (lambda (c) (member c '(#\Return #\Linefeed))) (concatenate 'string name value))
+      (bad "(CR or LF)"))
+    (when (member name +reserved-websocket-headers+ :test #'string-equal)
+      (bad "(set by the handshake)"))))
+
+(defun websocket-client-handshake (stream host port path tls &optional extra-headers)
+  "Perform the opening handshake as a client, adding EXTRA-HEADERS, an alist
+of (name . value). Signals WEBSOCKET-HANDSHAKE-FAILED if the server does not
+accept it."
+  (loop for (name . value) in extra-headers do (check-header name value))
+  (let ((key (base64-encode (random-octets 16)))
+        (host-name (if (find #\: host) (format nil "[~a]" host) host)))  ; IPv6
     (write-http-head stream (format nil "GET ~a HTTP/1.1" path)
-                     (list (cons "Host" (if (= port (if tls 443 80))
-                                            host
-                                            (format nil "~a:~d" host port)))
-                           '("Upgrade" . "websocket")
-                           '("Connection" . "Upgrade")
-                           (cons "Sec-WebSocket-Key" key)
-                           '("Sec-WebSocket-Version" . "13")
-                           '("Sec-WebSocket-Protocol" . "mqtt")))
+                     (append
+                      (list (cons "Host" (if (= port (if tls 443 80))
+                                             host-name
+                                             (format nil "~a:~d" host-name port)))
+                            '("Upgrade" . "websocket")
+                            '("Connection" . "Upgrade")
+                            (cons "Sec-WebSocket-Key" key)
+                            '("Sec-WebSocket-Version" . "13")
+                            '("Sec-WebSocket-Protocol" . "mqtt"))
+                      extra-headers))
     (multiple-value-bind (status headers) (read-http-head stream)
       (unless (and (>= (length status) 12) (string= (subseq status 9 12) "101"))
         (handshake-failed "server answered ~s" status))
@@ -382,14 +422,16 @@ Returns NIL at the end of the stream or after a close frame."
 ;;; ------------------------------------------------------------------
 ;;; Transports
 
-(defun websocket-upgrade (transport &key server path host port tls)
+(defun websocket-upgrade (transport &key server path host port tls allowed-origins headers)
   "Run the opening handshake on TRANSPORT's stream and switch the transport
-to WebSocket framing. On a server, PATH (a string) restricts the request path;
-on a client it is the path to request from HOST:PORT."
+to WebSocket framing. On a server, PATH (a string) restricts the request path
+and ALLOWED-ORIGINS the Origin; returns the request target and headers. On a
+client, PATH is the path to request from HOST:PORT, with HEADERS added."
   (let ((stream (transport-stream transport)))
-    (if server
-        (websocket-server-handshake stream :path path)
-        (websocket-client-handshake stream host port path tls))
-    (setf (transport-stream transport)
-          (make-instance 'websocket-stream :inner stream :role (if server :server :client)))
-    transport))
+    (multiple-value-prog1
+        (if server
+            (websocket-server-handshake stream :path path :allowed-origins allowed-origins)
+            (websocket-client-handshake stream host port path tls headers))
+      (setf (transport-stream transport)
+            (make-instance 'websocket-stream :inner stream
+                                             :role (if server :server :client))))))
