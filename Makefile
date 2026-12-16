@@ -4,7 +4,7 @@ SBCL ?= sbcl
 # 1 GB heap left too little room for the copying collector on CI.
 TEST_HEAP ?= 4096
 
-.PHONY: test examples fuzz
+.PHONY: test examples fuzz bench
 
 test:
 	$(SBCL) --dynamic-space-size $(TEST_HEAP) --non-interactive \
@@ -23,3 +23,8 @@ examples:
 # environment: FUZZ_CODEC (inputs), FUZZ_BROKER (sessions), FUZZ_SEED.
 fuzz:
 	$(SBCL) --non-interactive --load tests/fuzz.lisp
+
+# Broker benchmarks (well under a minute). Settings come from the environment;
+# see bench/broker-bench.lisp.
+bench:
+	$(SBCL) --dynamic-space-size $(TEST_HEAP) --non-interactive --load bench/broker-bench.lisp
