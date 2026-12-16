@@ -11,7 +11,7 @@
                 #:obuf-octets #:make-ibuf #:get-varint #:varint-size
                 #:make-tnode #:trie-insert #:trie-remove #:trie-match #:tnode-empty-p
                 #:client-transport #:transport-io-mode #:transport-shutdown
-                #:broker-connections #:conn-client-id #:conn-transport
+                #:broker-connections #:conn-client-id #:conn-keep-alive #:conn-transport
                 #:with-broker-lock #:parse-server-reference
                 #:client-effective-port #:conn-outbox #:mailbox-count
                 #:broker-pending-count #:make-tls-socket-transport
