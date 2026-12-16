@@ -32,7 +32,10 @@
   key
   key-password
   hostname
-  alpn-protocols)
+  alpn-protocols
+  ;; What a server handshake needs, loaded and checked once by the backend
+  ;; (SERVER-TLS-STATE). Never shared between options objects.
+  (server-state nil))
 
 (defun make-tls-options (&key backend (verify :default) ca-file ca-directory
                            certificate key key-password hostname alpn-protocols)
@@ -102,6 +105,35 @@ binary TLS stream and the IO mode (:FULL-DUPLEX or :POLLED)."))
 (defgeneric tls-backend-server-stream (backend socket options)
   (:documentation "Perform a server TLS handshake over usocket SOCKET. Returns the
 binary TLS stream and the IO mode."))
+
+(defgeneric tls-backend-prepare-server (backend options)
+  (:documentation "Load and check everything a server handshake with OPTIONS
+needs (certificate chain, private key, CA certificates), signalling an error if
+any of it is missing or unusable, including a key that does not match the
+certificate. Returns a backend-specific object, which SERVER-TLS-STATE keeps
+in OPTIONS for TLS-BACKEND-SERVER-STREAM."))
+
+(defvar *tls-prepare-lock* (bt:make-lock "mqtt5 TLS prepare"))
+
+(defun server-tls-state (options)
+  "The backend's prepared server state for OPTIONS, preparing it on first use.
+Files are read once per options object: to pick up changed files, prepare a
+fresh copy (PREPARE-SERVER-TLS)."
+  (or (tls-options-server-state options)
+      (bt:with-lock-held (*tls-prepare-lock*)
+        (or (tls-options-server-state options)
+            (setf (tls-options-server-state options)
+                  (tls-backend-prepare-server
+                   (find-tls-backend (tls-options-backend options)) options))))))
+
+(defun prepare-server-tls (tls)
+  "A fresh TLS-OPTIONS for a listener, made from TLS (T, a TLS-OPTIONS or a
+plist) with its certificate, key and CA files loaded and checked now. Signals
+an error if they are unusable."
+  (let ((options (copy-tls-options (ensure-tls-options tls))))
+    (setf (tls-options-server-state options) nil)
+    (server-tls-state options)
+    options))
 
 (defstruct (peer-certificate (:constructor make-peer-certificate (common-names fingerprint)))
   "The TLS peer's certificate, in a form independent of the TLS backend."
@@ -374,5 +406,5 @@ transport, before a reader exists) may call this."
 (defun open-listener (host port)
   (usocket:socket-listen host port :reuse-address t :element-type 'octet :backlog 128))
 
-(defun listener-port (listener)
-  (usocket:get-local-port listener))
+(defun listener-socket-port (socket)
+  (usocket:get-local-port socket))

@@ -388,6 +388,46 @@ may carry a code.
 
 There is no bridging.
 
+### Listeners at run time
+
+A running broker's listeners can change without a restart. `broker-listeners`
+lists them as `listener` objects, in the order they were opened (those of
+`:listeners` first), with readers `listener-port`, `listener-host` and
+`listener-tls`. Functions that take a listener also accept its local port,
+and `find-broker-listener` looks one up. `broker-listener-port` still gives
+the port of the listener at an index.
+
+```lisp
+;; Open another listener; the arguments are those of a :listeners plist.
+(defvar *wss* (mqtt5:add-broker-listener *broker* :port 8884 :websocket "/mqtt"
+                                         :tls '(:certificate "server.crt"
+                                                :key "server.key")))
+
+;; A renewed certificate: new handshakes use it, connections already
+;; established keep theirs.
+(mqtt5:reload-listener-tls *broker* 8883)                    ; same files, read again
+(mqtt5:reload-listener-tls *broker* 8883 '(:certificate "new.crt" :key "new.key"
+                                           :ca-file "ca.crt" :verify :required))
+
+;; Stop accepting on a listener.
+(mqtt5:remove-broker-listener *broker* *wss*)
+```
+
+`reload-listener-tls` loads and checks the certificate, key and CA files
+before it changes anything: an unreadable file, a file with no certificate, or
+a key that does not belong to the certificate signals an error and the old
+settings stay in force. `add-broker-listener` checks them the same way before
+it binds the port, and so does `start-broker` for the listeners it opens.
+Settings are read from the files once, when loaded, not at each handshake;
+call `reload-listener-tls` after replacing the files. A client that resumes a
+TLS 1.3 session from before the reload may not be shown the new certificate
+until it makes a full handshake.
+
+`remove-broker-listener` closes the listening socket; the connections it
+accepted continue until they end or are closed with
+`broker-disconnect-client`. Listeners added at run time last until
+`stop-broker`: a later `start-broker` opens only those given to `make-broker`.
+
 ### Persistence
 
 By default the broker keeps everything in memory. With a store it keeps its
@@ -587,7 +627,7 @@ client.
 
 ## Tests
 
-`make test` runs 1006 checks:
+`make test` runs 1085 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.
@@ -595,7 +635,8 @@ client.
 - **Broker features:** end to end through the client and through raw sockets.
 - **Client edge cases:** scripted with a fake server.
 - **TLS:** both backends on both sides, including mutual TLS, a rogue CA,
-  host-name mismatch and concurrent traffic on one connection.
+  host-name mismatch, concurrent traffic on one connection, and certificates
+  reloaded on a running listener.
 - **WebSocket:** the handshake and framing rules, ws and wss with both TLS
   backends, and frames arriving in short reads.
 - **Interoperability:** with Eclipse Mosquitto, over TCP, TLS and WebSocket.

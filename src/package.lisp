@@ -116,6 +116,15 @@
    #:stop-broker
    #:with-broker
    #:broker-listener-port
+   #:broker-listeners
+   #:find-broker-listener
+   #:add-broker-listener
+   #:remove-broker-listener
+   #:reload-listener-tls
+   #:listener
+   #:listener-port
+   #:listener-host
+   #:listener-tls
    #:broker-retained-count
    #:broker-session-count
    #:broker-publish
