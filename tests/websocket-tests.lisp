@@ -336,3 +336,38 @@ form) are added to the listener's plist; the other ARGS go to the broker."
                         '(("Host" . "elsewhere"))
                         '(("sec-websocket-protocol" . "other"))))
     (signals mqtt-error (make-client :websocket t :websocket-headers headers) "~s" headers)))
+
+(test websocket-pongs-and-data-interleave
+  ;; The reader thread sends pongs while the writer thread sends data; a flush
+  ;; outside the write lock once sent buffered bytes twice.
+  (with-ws-broker ()
+    (with-raw-connection (s)
+      (ws-raw-handshake s)
+      (ws-raw-frame s 2 (encode-packet (make-instance 'connect-packet :client-id "busy")))
+      (is (typep (ws-read-packet s) 'connack-packet))
+      (ws-raw-frame s 2 (encode-packet (make-instance 'subscribe-packet :id 1
+                                                      :subscriptions (list (make-subscription "t")))))
+      (is (typep (ws-read-packet s) 'suback-packet))
+      (let* ((n 2000) (pings 300)
+             (broker *broker*)          ; specials are not seen by new threads
+             (publisher (bt:make-thread
+                         (lambda ()
+                           (dotimes (i n) (broker-publish broker "t" (princ-to-string i))))
+                         :name "publisher"))
+             (payloads '()) (pongs 0) (bad nil))
+        (dotimes (i pings) (ws-raw-frame s 9 (princ-to-string i)))
+        (bt:join-thread publisher)
+        (loop until (or bad (and (= pongs pings) (= (length payloads) n)))
+              do (multiple-value-bind (opcode payload) (ws-raw-read-frame s)
+                   (case opcode
+                     (10 (incf pongs))
+                     (2 (let ((p (handler-case (decode-packet-octets payload)
+                                   (error () nil))))
+                          (if (typep p 'publish-packet)
+                              (push (map 'string #'code-char (packet-payload p)) payloads)
+                              (setf bad (list :frame payload)))))
+                     (t (setf bad (list :opcode opcode))))))
+        (is (null bad) "malformed output: ~s" bad)
+        (is (= pings pongs))
+        (is (equal (loop for i below n collect (princ-to-string i)) (reverse payloads))
+            "each message once, in order")))))

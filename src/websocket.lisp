@@ -260,8 +260,8 @@ accept it."
    ;; :CLIENT masks what it sends and requires unmasked frames; :SERVER the
    ;; reverse (RFC 6455 5.1).
    (role :initarg :role :reader ws-role)
-   ;; Serializes frames: data frames from senders, pongs and closes from
-   ;; the reader.
+   ;; Serializes all output to the inner stream, writes and flushes: data
+   ;; frames from senders, pongs and close echoes from the reader.
    (write-lock :initform (bt:make-lock "mqtt5 websocket") :reader ws-write-lock)
    ;; The data frame being read: payload bytes left, mask key, offset.
    (remaining :initform 0 :accessor ws-remaining)
@@ -413,11 +413,18 @@ Returns NIL at the end of the stream or after a close frame."
   (ws-write-frame s 2 (make-octets 1 :initial-element byte))
   byte)
 
+;;; The reader thread writes too (pongs, close echoes), so every use of the
+;;; inner stream's output side, flushes included, takes the write lock: an
+;;; SBCL fd-stream's output buffer is not safe for concurrent use, and a
+;;; flush racing a write sent buffered bytes twice.
+
 (defmethod sb-gray:stream-finish-output ((s websocket-stream))
-  (finish-output (ws-inner s)))
+  (bt:with-lock-held ((ws-write-lock s))
+    (finish-output (ws-inner s))))
 
 (defmethod sb-gray:stream-force-output ((s websocket-stream))
-  (force-output (ws-inner s)))
+  (bt:with-lock-held ((ws-write-lock s))
+    (force-output (ws-inner s))))
 
 ;;; ------------------------------------------------------------------
 ;;; Transports
