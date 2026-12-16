@@ -66,7 +66,7 @@
                          payload))))
 
 (defun ws-raw-read-frame (stream)
-  "Read one unmasked frame from the server: opcode and payload, or :CLOSED."
+  "Read one frame: opcode and unmasked payload, or :CLOSED."
   (handler-case
       (let* ((b0 (read-byte stream)) (b1 (read-byte stream))
              (n (logand b1 #x7F)))
@@ -75,8 +75,18 @@
                   (127 (loop repeat 8 for v = (read-byte stream)
                              then (logior (ash v 8) (read-byte stream)) finally (return v)))
                   (t n)))
-        (values (logand b0 #x0F) (raw-read-octets stream n)))
+        (let ((key (and (logbitp 7 b1) (raw-read-octets stream 4)))
+              (payload (raw-read-octets stream n)))
+          (when key
+            (dotimes (i n) (setf (aref payload i) (logxor (aref payload i) (aref key (mod i 4))))))
+          (values (logand b0 #x0F) payload)))
     (error () :closed)))
+
+(defun ws-raw-read-close (stream)
+  "Read one frame and return the status code of the Close frame it must be."
+  (multiple-value-bind (opcode payload) (ws-raw-read-frame stream)
+    (and (eql opcode 8) (= 2 (length payload))
+         (logior (ash (aref payload 0) 8) (aref payload 1)))))
 
 (defun ws-read-packet (stream)
   "Read one data frame and decode the MQTT packet it holds."
@@ -153,13 +163,68 @@ form) are added to the listener's plist; the other ARGS go to the broker."
     (with-raw-connection (s)
       (ws-raw-handshake s)
       (ws-raw-frame s 1 (encode-packet (make-instance 'connect-packet :client-id "t")))
+      ;; Unsupported data (RFC 6455 7.4.1).
+      (is (eql 1003 (ws-raw-read-close s)))
       (is (eq :closed (ws-raw-read-frame s))))
-    ;; An unmasked client frame (RFC 6455 5.1).
+    ;; An unmasked client frame (RFC 6455 5.1): protocol error.
     (with-raw-connection (s)
       (ws-raw-handshake s)
       (ws-raw-frame s 2 (encode-packet (make-instance 'connect-packet :client-id "u")) :mask nil)
+      (is (eql 1002 (ws-raw-read-close s)))
       (is (eq :closed (ws-raw-read-frame s))))
     (is (wait-until (lambda () (zerop (broker-pending-count *broker*)))))))
+
+(defun ws-raw-connect (stream client-id)
+  (ws-raw-handshake stream)
+  (ws-raw-frame stream 2 (encode-packet (make-instance 'connect-packet :client-id client-id)))
+  (ws-read-packet stream))
+
+(test websocket-broker-close-handshake
+  ;; A connection the broker ends gets a Close frame after the DISCONNECT, so
+  ;; browsers see a clean close (code 1000) instead of 1006 (RFC 6455 7.1.1).
+  (with-ws-broker ()
+    (with-raw-connection (s)
+      (is (typep (ws-raw-connect s "c1") 'connack-packet))
+      ;; A second CONNECT is a protocol error (MQTT-3.1.0-2).
+      (ws-raw-frame s 2 (encode-packet (make-instance 'connect-packet :client-id "c1")))
+      (let ((p (ws-read-packet s)))
+        (is (typep p 'disconnect-packet))
+        (is (eql #x82 (and (typep p 'disconnect-packet) (packet-reason-code p)))))
+      (is (eql 1000 (ws-raw-read-close s)))
+      ;; Data after the broker's Close is dropped, and our Close ends it.
+      (ws-raw-frame s 2 (encode-packet (make-instance 'pingreq-packet)))
+      (ws-raw-frame s 8 (octets 3 232))
+      (is (eq :closed (ws-raw-read-frame s))))
+    ;; A client that never answers the Close is dropped after the grace period.
+    (with-raw-connection (s)
+      (is (typep (ws-raw-connect s "c2") 'connack-packet))
+      (ws-raw-frame s 2 (encode-packet (make-instance 'connect-packet :client-id "c2")))
+      (is (typep (ws-read-packet s) 'disconnect-packet))
+      (is (eql 1000 (ws-raw-read-close s)))
+      (is (eq :closed (ws-raw-read-frame s))))
+    (is (wait-until (lambda () (zerop (hash-table-count (broker-connections *broker*))))))))
+
+(test websocket-client-close-handshake
+  ;; DISCONNECT sends a Close frame after the DISCONNECT packet and waits for
+  ;; the server's answer (RFC 6455 7.1.1).
+  (let ((seen '()))
+    (with-fake-server (port raw)
+        (progn
+          (websocket-server-handshake raw :path "/mqtt")
+          (let ((ws (make-instance 'websocket-stream :inner raw :role :server)))
+            (fake-accept ws)
+            (push (type-of (read-packet ws)) seen)
+            (push (ws-raw-read-close raw) seen)
+            (ws-raw-frame raw 8 (octets 3 232) :mask nil)))
+      (let ((c (make-client :host "127.0.0.1" :port port :websocket "/mqtt"
+                            :client-id "wsclose")))
+        (connect c)
+        (let ((start (get-internal-real-time)))
+          (disconnect c)
+          (is (< (- (get-internal-real-time) start)
+                 (* 1 internal-time-units-per-second))
+              "the server's answer ends the wait"))))
+    (is (equal '(1000 disconnect-packet) seen))))
 
 (test websocket-short-reads
   ;; Frames arriving a few bytes at a time, as over TLS.

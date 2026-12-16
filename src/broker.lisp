@@ -431,7 +431,13 @@ connection down.")
           (unless (store-wait (broker-store (conn-broker conn)) (gated-lsn item))
             (return))
           (setf item (gated-item item)))
-        (when (eq item :close) (return))
+        (when (eq item :close)
+          ;; Over WebSocket, send a Close frame and let the reader wait for
+          ;; the client's answer, so the client sees a clean close rather
+          ;; than a dropped connection (RFC 6455 7.1.1). The close deadline
+          ;; bounds the wait.
+          (transport-begin-close tr)
+          (return-from writer-loop))
         (handler-case
             (let ((octets (if (typep item 'packet) (encode-packet item) item)))
               (transport-send-octets tr octets)
