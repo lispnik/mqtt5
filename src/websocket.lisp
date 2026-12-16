@@ -268,7 +268,10 @@ accept it."
    (mask :initform nil :accessor ws-mask)
    (mask-offset :initform 0 :accessor ws-mask-offset)
    (eof :initform nil :accessor ws-eof)
-   (close-sent :initform nil :accessor ws-close-sent)))
+   ;; Set once a Close frame has gone out, ours or an echo of the peer's.
+   (close-sent :initform nil :accessor ws-close-sent)
+   ;; The status our Close frame carries: 1000, or why we gave up on the peer.
+   (close-code :initform 1000 :accessor ws-close-code)))
 
 (defmethod stream-element-type ((s websocket-stream)) 'octet)
 
@@ -279,6 +282,20 @@ accept it."
 
 (defun ws-lost (control &rest args)
   (error 'connection-lost :message (apply #'format nil control args)))
+
+(defun ws-fail (s code control &rest args)
+  "The peer broke the WebSocket protocol: our Close frame will carry CODE
+(RFC 6455 7.4.1)."
+  (setf (ws-close-code s) code)
+  (apply #'ws-lost control args))
+
+(defun ws-skip-octets (s n)
+  "Read and discard N octets of frame payload."
+  (let ((buf (make-octets (min n 4096))))
+    (loop while (plusp n)
+          do (let ((got (read-sequence buf (ws-inner s) :end (min n (length buf)))))
+               (when (zerop got) (ws-lost "end of stream inside a WebSocket frame"))
+               (decf n got)))))
 
 (defun ws-read-octets (s n)
   "Read exactly N octets of a frame header or control payload."
@@ -333,10 +350,10 @@ Returns NIL at the end of the stream or after a close frame."
              (masked (logbitp 7 b1))
              (len (logand b1 #x7F)))
         (unless (zerop (logand b0 #x70))
-          (ws-lost "WebSocket frame with reserved bits set"))
+          (ws-fail s 1002 "WebSocket frame with reserved bits set"))
         ;; Client frames are masked, server frames are not (RFC 6455 5.1).
         (unless (eq masked (eq (ws-role s) :server))
-          (ws-lost "WebSocket frame ~:[not ~;~]masked" masked))
+          (ws-fail s 1002 "WebSocket frame ~:[not ~;~]masked" masked))
         (setf len (case len
                     (126 (let ((v (ws-read-octets s 2))) (logior (ash (aref v 0) 8) (aref v 1))))
                     (127 (let ((v (ws-read-octets s 8)))
@@ -345,13 +362,17 @@ Returns NIL at the end of the stream or after a close frame."
         (let ((mask (and masked (ws-read-octets s 4))))
           (case opcode
             ((0 2)                      ; continuation, binary
-             (unless (zerop len)
-               (setf (ws-remaining s) len (ws-mask s) mask (ws-mask-offset s) 0)
-               (return t)))
-            (1 (ws-lost "MQTT packet in a WebSocket text frame (MQTT-6.0.0-1)"))
+             (cond ((zerop len))
+                   ;; Once our Close is out, data from the peer is no longer
+                   ;; acted on (RFC 6455 1.4): say, packets after the
+                   ;; broker's DISCONNECT.
+                   ((ws-close-sent s) (ws-skip-octets s len))
+                   (t (setf (ws-remaining s) len (ws-mask s) mask (ws-mask-offset s) 0)
+                      (return t))))
+            (1 (ws-fail s 1003 "MQTT packet in a WebSocket text frame (MQTT-6.0.0-1)"))
             ((8 9 10)
              (when (or (> len 125) (not (logbitp 7 b0)))
-               (ws-lost "malformed WebSocket control frame"))
+               (ws-fail s 1002 "malformed WebSocket control frame"))
              (let ((payload (ws-read-octets s len)))
                (unmask payload mask 0 0 len)
                (case opcode
@@ -362,7 +383,7 @@ Returns NIL at the end of the stream or after a close frame."
                     (ignore-errors (ws-write-frame s 8 payload :end (min len 2) :flush t)))
                   (return nil))
                  (9 (ws-write-frame s 10 payload :flush t)))))
-            (t (ws-lost "unknown WebSocket opcode ~d" opcode))))))))
+            (t (ws-fail s 1002 "unknown WebSocket opcode ~d" opcode))))))))
 
 (defun ws-ensure-data (s)
   (or (plusp (ws-remaining s)) (ws-next-data-frame s)))
@@ -400,18 +421,36 @@ Returns NIL at the end of the stream or after a close frame."
                  do (unless (ws-next-data-frame s) (return nil))
                     (when (plusp (ws-remaining s)) (return t))))))
 
+(defun ws-check-open (s)
+  ;; No data frames after a Close frame (RFC 6455 5.5.1).
+  (when (ws-close-sent s)
+    (ws-lost "the WebSocket connection is closing")))
+
 (defmethod sb-gray:stream-write-sequence ((s websocket-stream) seq &optional (start 0) end)
   ;; One binary frame per call. An MQTT packet may span frames (MQTT-6.0.0-2),
   ;; and TRANSPORT-SEND-OCTETS writes in chunks so the write timeout sees
   ;; progress.
+  (ws-check-open s)
   (let ((end (or end (length seq))))
     (when (< start end)
       (ws-write-frame s 2 seq :start start :end end))
     seq))
 
 (defmethod sb-gray:stream-write-byte ((s websocket-stream) byte)
+  (ws-check-open s)
   (ws-write-frame s 2 (make-octets 1 :initial-element byte))
   byte)
+
+(defmethod stream-send-close ((s websocket-stream) code)
+  ;; If the peer's Close was already echoed, the closing handshake only waits
+  ;; for the peer to close the connection.
+  (unless (ws-close-sent s)
+    (setf (ws-close-sent s) t)
+    (let ((code (or code (ws-close-code s))))
+      (ws-write-frame s 8 (make-array 2 :element-type 'octet
+                                     :initial-contents (list (ldb (byte 8 8) code)
+                                                             (ldb (byte 8 0) code))))))
+  t)
 
 ;;; The reader thread writes too (pongs, close echoes), so every use of the
 ;;; inner stream's output side, flushes included, takes the write lock: an

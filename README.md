@@ -574,15 +574,20 @@ connect over WebSocket, all three return `nil`.
 
 Both ends offer and select the `mqtt` subprotocol. Packets travel in binary
 frames: a packet may span frames and a frame may carry several packets. Pings
-are answered, and a close frame ends the connection. The broker closes a
-connection that sends MQTT in a text frame (MQTT-6.0.0-1), that sends an
-unmasked frame, or that does not finish the handshake within
-`:connect-timeout`. A handshake the server refuses signals
-`websocket-handshake-failed` on the client.
+are answered. Either end closes with the WebSocket closing handshake (RFC 6455
+7.1.1), so a browser sees a clean close rather than code 1006. When the broker
+ends a connection, it sends a Close frame (status 1000) after the DISCONNECT,
+ignores anything else the client sends, and waits up to two seconds for the
+client's Close. `disconnect` likewise sends a Close frame and waits up to two
+seconds for the server's. The broker closes a connection that sends MQTT in a
+text frame (MQTT-6.0.0-1, status 1003), that sends an unmasked frame (status
+1002), or that does not finish the handshake within `:connect-timeout`. A
+handshake the server refuses signals `websocket-handshake-failed` on the
+client.
 
 ## Tests
 
-`make test` runs 992 checks:
+`make test` runs 1006 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.

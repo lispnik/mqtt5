@@ -1515,12 +1515,15 @@ automatically. Returns the response MESSAGE."
           (with-client-lock (client)
             (remhash key (client-requests client))))))))
 
+(defparameter +close-wait+ 2
+  "Seconds DISCONNECT waits for the server to answer a WebSocket Close frame.")
+
 (defun disconnect (client &key (reason-code 0) session-expiry-interval user-properties
                                reason-string)
   "Close the connection with a DISCONNECT packet and stop the client's threads.
 Use REASON-CODE #x04 to have the server publish the will message.
 SESSION-EXPIRY-INTERVAL changes how long the server keeps the session."
-  (let ((transport nil) (threads '()))
+  (let ((transport nil) (threads '()) (closing nil))
     (with-client-lock (client)
       (setf (client-stopping client) t)
       (setf transport (client-transport client))
@@ -1536,11 +1539,22 @@ SESSION-EXPIRY-INTERVAL changes how long the server keeps the session."
                                        (list :reason-string reason-string))
                                      (when user-properties
                                        (list :user-properties user-properties)))))))
-      (when transport (transport-shutdown transport))
+      (when transport
+        ;; Over WebSocket, a Close frame first; the server answers it and the
+        ;; reader ends on its own (RFC 6455 7.1.1).
+        (setf closing (and (connectedp client) (transport-begin-close transport)))
+        (unless closing (transport-shutdown transport)))
       (setf threads (list (client-reader-thread client)
                           (client-keepalive-thread client)
                           (client-reconnect-thread client)))
       (notify client))
+    (when closing
+      (let ((reader (first threads))
+            (deadline (+ (now) +close-wait+)))
+        (loop while (and reader (not (eq reader (bt:current-thread)))
+                         (bt:thread-alive-p reader) (< (now) deadline))
+              do (sleep 0.01)))
+      (transport-shutdown transport))
     (mapc #'join-quietly threads)
     (let ((delivery (client-delivery-thread client)))
       (when delivery

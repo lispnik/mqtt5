@@ -209,32 +209,67 @@ WebSocket (section 6), with WEBSOCKET-HEADERS added to the handshake."
 (defconstant +send-chunk+ 16384
   "Bytes written between progress marks, for the write timeout.")
 
-(defun transport-send-octets (transport octets)
-  "Write OCTETS and flush. Signals CONNECTION-LOST if the transport is closed or
-the write fails, including when the write timeout shuts it down."
+(defmacro with-transport-send ((stream transport) &body body)
+  "Run BODY with STREAM bound to TRANSPORT's stream, under its send lock, with
+send progress tracked for the write timeout. BODY should set progress with
+MARK-SEND-PROGRESS between large writes. Signals CONNECTION-LOST if the
+transport is closed or a write fails, including when the write timeout shuts
+it down."
+  `(call-with-transport-send ,transport (lambda (,stream) ,@body)))
+
+(defun mark-send-progress (transport)
+  (setf (transport-send-progress transport) (now)))
+
+(defun call-with-transport-send (transport fn)
   (bt:with-lock-held ((transport-send-lock transport))
     (when (or (transport-closed-p transport) (transport-shut-p transport))
       (error 'connection-lost :message "transport is closed"))
     (handler-case
-        (let ((stream (transport-stream transport)))
-          (unwind-protect
-               (progn
-                 ;; In chunks, so a large packet going out slowly is not
-                 ;; mistaken for a stalled one.
-                 (loop for start from 0 below (length octets) by +send-chunk+
-                       do (setf (transport-send-progress transport) (now))
-                          (write-sequence octets stream
-                                          :start start
-                                          :end (min (length octets) (+ start +send-chunk+))))
-                 (setf (transport-send-progress transport) (now))
-                 (finish-output stream))
-            (setf (transport-send-progress transport) nil)))
+        (unwind-protect
+             (progn
+               (mark-send-progress transport)
+               (multiple-value-prog1 (funcall fn (transport-stream transport))
+                 (mark-send-progress transport)
+                 (finish-output (transport-stream transport))))
+          (setf (transport-send-progress transport) nil))
       (error (e)
         (setf (transport-shut-p transport) t)
         (ignore-errors (usocket:socket-shutdown (transport-socket transport) :io))
         (error (or (transport-shut-reason transport)
-                   (make-condition 'connection-lost :message (princ-to-string e)))))))
+                   (make-condition 'connection-lost :message (princ-to-string e))))))))
+
+(defun transport-send-octets (transport octets)
+  "Write OCTETS and flush. Signals CONNECTION-LOST if the transport is closed or
+the write fails, including when the write timeout shuts it down."
+  (with-transport-send (stream transport)
+    ;; In chunks, so a large packet going out slowly is not mistaken for a
+    ;; stalled one.
+    (loop for start from 0 below (length octets) by +send-chunk+
+          do (mark-send-progress transport)
+             (write-sequence octets stream
+                             :start start
+                             :end (min (length octets) (+ start +send-chunk+)))))
   octets)
+
+(defgeneric stream-send-close (stream code)
+  (:documentation "Send STREAM's protocol-level close message, with status CODE
+if the stream has a notion of one, and return true; after it, the stream
+refuses further output but can still be read until the peer's answer. The
+default does nothing and returns NIL.")
+  (:method (stream code)
+    (declare (ignore stream code))
+    nil))
+
+(defun transport-begin-close (transport &optional code)
+  "Start closing TRANSPORT. If its stream has a close message (a WebSocket Close
+frame, RFC 6455 5.5.1), send it with CODE (or the stream's own choice) and
+return T: the reader then sees the end of the stream when the peer answers,
+and closes the transport as usual. Otherwise, or if the message cannot be
+sent, shut the transport down and return NIL."
+  (or (ignore-errors
+       (with-transport-send (stream transport)
+         (stream-send-close stream code)))
+      (progn (transport-shutdown transport) nil)))
 
 ;;; Write timeouts. A peer that stops reading leaves a sender blocked in the
 ;;; kernel indefinitely: TCP gives up only if the peer vanishes, and only after
