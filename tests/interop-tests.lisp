@@ -75,6 +75,28 @@
   (let ((out (uiop:process-info-output proc)))
     (loop for line = (read-line out nil) while line collect line)))
 
+(test mosquitto-sub-resolves-outbound-topic-aliases
+  ;; mosquitto_sub advertising a Topic Alias Maximum of 2 receives messages on
+  ;; three topics, so aliases are both reused and reassigned.
+  (if (not (mosquitto-available-p))
+      (skip "mosquitto is not installed")
+      (with-test-broker ()
+        (let* ((topics (loop for i below 9
+                             collect (format nil "aliases/topic/~d" (mod i 3))))
+               (proc (run-mosquitto-sub (list "-h" "127.0.0.1" "-p" (princ-to-string *port*)
+                                              "-t" "aliases/#" "-q" "1" "-C" "9" "-W" "10"
+                                              "-D" "connect" "topic-alias-maximum" "2"
+                                              "-F" "%t|%p"))))
+          (is (wait-until (lambda () (plusp (broker-session-count *broker*)))))
+          (sleep 0.2)
+          (loop for topic in topics for i from 0
+                do (broker-publish *broker* topic (princ-to-string i) :qos 1))
+          (let ((lines (process-output-lines proc)))
+            (is (equal (loop for topic in topics for i from 0
+                             collect (format nil "~a|~d" topic i))
+                       lines)
+                "mosquitto_sub output: ~s" lines))))))
+
 (test mosquitto-tools-against-broker
   (if (not (mosquitto-available-p))
       (skip "mosquitto is not installed")
