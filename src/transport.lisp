@@ -175,16 +175,20 @@ presented none.")
                                 :tls-backend backend
                                 :peer (socket-peer-string sock)))))
 
-(defun open-transport (host port &key tls (connect-timeout 30) websocket websocket-headers)
+(defun open-transport (host port &key tls (connect-timeout 30) websocket websocket-headers
+                                     proxy)
   "Connect to HOST:PORT, with TLS if TLS is true (T, a TLS-OPTIONS, or a plist
 of MAKE-TLS-OPTIONS arguments). WEBSOCKET, a request path, carries MQTT over
-WebSocket (section 6), with WEBSOCKET-HEADERS added to the handshake."
+WebSocket (section 6), with WEBSOCKET-HEADERS added to the handshake. PROXY, a
+PROXY, tunnels the connection through it (proxy.lisp)."
   ;; :CONNECTION-TIMEOUT, not :TIMEOUT: usocket also makes :TIMEOUT the
   ;; stream's read timeout, which would drop any connection idle for longer
   ;; than CONNECT-TIMEOUT even though keep alive is what bounds idleness.
-  (let ((sock (usocket:socket-connect host port :element-type 'octet
-                                                :connection-timeout connect-timeout
-                                                :nodelay t))
+  (let ((sock (if proxy
+                  (funcall 'open-proxy-tunnel proxy host port connect-timeout)
+                  (usocket:socket-connect host port :element-type 'octet
+                                                    :connection-timeout connect-timeout
+                                                    :nodelay t)))
         (ok nil))
     (unwind-protect
          (let ((transport
