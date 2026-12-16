@@ -421,30 +421,62 @@ connection down.")
     (setf (conn-pending conn) nil)
     (decf (broker-pending-count broker))))
 
+(defun write-batch (conn items)
+  "Write ITEMS, taken from the outbox in order, flushing as few times as
+possible. Returns :CLOSE after a :CLOSE item, NIL if the connection must end
+(a failed write or store), else T."
+  (let* ((broker (conn-broker conn))
+         (tr (conn-transport conn))
+         (out '())                      ; octets to write, newest first
+         (durable 0))                   ; LSN known durable in this batch
+    (flet ((send ()
+             (when out
+               (let ((list (nreverse out)))
+                 (setf out '())
+                 (transport-send-octets-list tr list)
+                 (count-stat broker packets-sent (length list))
+                 (count-stat broker bytes-sent (reduce #'+ list :key #'length))))))
+      (handler-case
+          (loop for (item . rest) on items
+                do (when (gated-p item)
+                     (when (> (gated-lsn item) durable)
+                       ;; What is ready goes out first. Then one wait covers
+                       ;; every gated item in the batch: the store commits
+                       ;; them together.
+                       (send)
+                       (let ((lsn (loop for i in (cons item rest)
+                                        when (gated-p i) maximize (gated-lsn i))))
+                         ;; If the store failed the state behind this packet
+                         ;; may be lost: end the connection rather than
+                         ;; acknowledge it.
+                         (unless (store-wait (broker-store broker) lsn)
+                           (return-from write-batch nil))
+                         (setf durable lsn)))
+                     (setf item (gated-item item)))
+                   (when (eq item :close)
+                     (send)
+                     (return-from write-batch :close))
+                   (push (if (typep item 'packet) (encode-packet item) item) out)
+                finally (send))
+        (error () (return-from write-batch nil))))
+    t))
+
 (defun writer-loop (conn)
-  (let ((tr (conn-transport conn)))
+  (let ((tr (conn-transport conn))
+        (outbox (conn-outbox conn)))
     (loop
-      (let ((item (mailbox-get (conn-outbox conn))))
-        (when (gated-p item)
-          ;; If the store failed the state behind this packet may be lost:
-          ;; end the connection rather than acknowledge it.
-          (unless (store-wait (broker-store (conn-broker conn)) (gated-lsn item))
-            (return))
-          (setf item (gated-item item)))
-        (when (eq item :close)
-          ;; Over WebSocket, send a Close frame and let the reader wait for
-          ;; the client's answer, so the client sees a clean close rather
-          ;; than a dropped connection (RFC 6455 7.1.1). The close deadline
-          ;; bounds the wait.
-          (transport-begin-close tr)
-          (return-from writer-loop))
-        (handler-case
-            (let ((octets (if (typep item 'packet) (encode-packet item) item)))
-              (transport-send-octets tr octets)
-              (let ((broker (conn-broker conn)))
-                (count-stat broker packets-sent)
-                (count-stat broker bytes-sent (length octets))))
-          (error () (return)))))
+      ;; Everything queued goes out together: under load, many packets
+      ;; share one flush (one system call) instead of one each.
+      (let ((items (cons (mailbox-get outbox) (mailbox-drain outbox))))
+        (case (write-batch conn items)
+          (:close
+           ;; Over WebSocket, send a Close frame and let the reader wait for
+           ;; the client's answer, so the client sees a clean close rather
+           ;; than a dropped connection (RFC 6455 7.1.1). The close deadline
+           ;; bounds the wait.
+           (transport-begin-close tr)
+           (return-from writer-loop))
+          ((nil) (return)))))
     (transport-shutdown tr)))
 
 ;;; ------------------------------------------------------------------

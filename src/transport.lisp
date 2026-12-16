@@ -238,18 +238,37 @@ it down."
         (error (or (transport-shut-reason transport)
                    (make-condition 'connection-lost :message (princ-to-string e))))))))
 
+(defun write-octets-in-chunks (transport stream octets)
+  ;; In chunks, so a large packet going out slowly is not mistaken for a
+  ;; stalled one.
+  (loop for start from 0 below (length octets) by +send-chunk+
+        do (mark-send-progress transport)
+           (write-sequence octets stream
+                           :start start
+                           :end (min (length octets) (+ start +send-chunk+)))))
+
 (defun transport-send-octets (transport octets)
   "Write OCTETS and flush. Signals CONNECTION-LOST if the transport is closed or
 the write fails, including when the write timeout shuts it down."
   (with-transport-send (stream transport)
-    ;; In chunks, so a large packet going out slowly is not mistaken for a
-    ;; stalled one.
-    (loop for start from 0 below (length octets) by +send-chunk+
-          do (mark-send-progress transport)
-             (write-sequence octets stream
-                             :start start
-                             :end (min (length octets) (+ start +send-chunk+)))))
+    (write-octets-in-chunks transport stream octets))
   octets)
+
+(defconstant +send-batch-bytes+ 65536
+  "Bytes TRANSPORT-SEND-OCTETS-LIST writes under one hold of the send lock.")
+
+(defun transport-send-octets-list (transport list)
+  "Write the octet vectors in LIST in order, as TRANSPORT-SEND-OCTETS would, but
+flushing once per +SEND-BATCH-BYTES+ rather than once per vector: queued
+packets go out in as few writes as the stream allows. The send lock is
+released between groups, since a polled transport's reader needs it."
+  (loop while list
+        do (with-transport-send (stream transport)
+             (loop with bytes = 0
+                   while (and list (< bytes +send-batch-bytes+))
+                   do (let ((octets (pop list)))
+                        (write-octets-in-chunks transport stream octets)
+                        (incf bytes (length octets)))))))
 
 (defgeneric stream-send-close (stream code)
   (:documentation "Send STREAM's protocol-level close message, with status CODE

@@ -920,3 +920,77 @@ socket buffers."
       (is (eql 1048576 (client-server-property c :maximum-packet-size)))
       (signals packet-too-large
         (publish c "t" (make-array 1100000 :element-type '(unsigned-byte 8)))))))
+
+;;; Scaling: a connection's writer sends what has queued up together.
+
+(test writer-sends-queued-packets-in-order
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-connect s :client-id "w")
+      (let* ((conn (broker-conn-for *broker* "w"))
+             (tr (conn-transport conn)))
+        ;; While the writer cannot send, its queue builds up; then it sends
+        ;; the lot together, packets and pre-encoded octets alike, in order.
+        (bt:with-lock-held ((mqtt5::transport-send-lock tr))
+          (dotimes (i 20)
+            (let ((p (make-instance 'publish-packet :topic "w" :payload (format nil "~d" i))))
+              (mqtt5::conn-send conn (if (evenp i) p (encode-packet p)))))
+          (sleep 0.1))
+        (is (equal (loop for i below 20 collect (format nil "~d" i))
+                   (loop repeat 20
+                         collect (let ((p (raw-read s)))
+                                   (and (typep p 'publish-packet)
+                                        (utf8-decode (packet-payload p)))))))
+        ;; Packets queued before a close go out before the DISCONNECT.
+        (bt:with-lock-held ((mqtt5::transport-send-lock tr))
+          (mqtt5::conn-send conn (make-instance 'pingresp-packet))
+          (mqtt5::conn-close conn #x98)
+          (sleep 0.1))
+        (is (typep (raw-read s) 'pingresp-packet))
+        (let ((p (raw-read s)))
+          (is (typep p 'disconnect-packet))
+          (is (eql #x98 (and (typep p 'disconnect-packet) (packet-reason-code p)))))
+        (is (member (raw-read s) '(nil :closed)))))))
+
+(defclass gate-store (store)
+  ((pending :initform nil :accessor gate-pending)
+   (durable :initform 0 :accessor gate-durable))
+  (:documentation "A store whose durability the test controls."))
+
+(defmethod store-pending-lsn ((s gate-store)) (gate-pending s))
+(defmethod store-append ((s gate-store) record) (declare (ignore record)) 0)
+(defmethod store-wait ((s gate-store) lsn)
+  (loop repeat 500
+        until (>= (gate-durable s) lsn)
+        do (sleep 0.01))
+  (>= (gate-durable s) lsn))
+
+(test writer-holds-gated-packets
+  ;; A packet sent while a store record is not yet durable waits for it, as
+  ;; does everything queued after it; what was queued before goes out.
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-connect s :client-id "g")
+      (let* ((conn (broker-conn-for *broker* "g"))
+             (tr (conn-transport conn))
+             (store (make-instance 'gate-store)))
+        (flet ((send (name)
+                 (mqtt5::conn-send conn (make-instance 'publish-packet :topic name)))
+               (next-topic ()
+                 (let ((p (raw-read s))) (and (typep p 'publish-packet) (packet-topic p)))))
+          (setf (slot-value *broker* 'mqtt5::store) store)
+          (unwind-protect
+               (progn
+                 (bt:with-lock-held ((mqtt5::transport-send-lock tr))
+                   (send "ready")
+                   (setf (gate-pending store) 1)
+                   (send "gated")
+                   (setf (gate-pending store) nil)
+                   (send "after"))
+                 (is (equal "ready" (next-topic)))
+                 (sleep 0.3)
+                 (is (not (listen s)) "nothing passes the record that is not durable")
+                 (setf (gate-durable store) 1)
+                 (is (equal "gated" (next-topic)))
+                 (is (equal "after" (next-topic))))
+            (setf (slot-value *broker* 'mqtt5::store) nil)))))))
