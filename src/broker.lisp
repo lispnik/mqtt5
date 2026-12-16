@@ -101,7 +101,8 @@ broker lock, by connection threads, so they are words updated atomically."
    (retained :initform (make-hash-table :test 'equal) :reader broker-retained)
    (connections :initform (make-hash-table :test 'eq) :reader broker-connections)
    (share-counters :initform (make-hash-table :test 'equal) :reader broker-share-counters)
-   (listeners :initform nil :accessor broker-listeners)
+   ;; LISTENER structures, in the order opened. Changed under the broker lock.
+   (listeners :initform nil :accessor broker-listener-list)
    (threads :initform nil :accessor broker-threads)
    (running :initform nil :accessor broker-running)
    ;; Configuration
@@ -1513,11 +1514,44 @@ are already; then return NIL, logging at most once a second."
             nil)
           (progn (incf (broker-pending-count broker)) t)))))
 
-(defun accept-loop (broker listener tls spec)
-  (loop while (broker-running broker)
+(defstruct (listener (:constructor %make-listener
+                         (socket spec host %tls
+                          &aux (port (listener-socket-port socket))))
+                     (:copier nil))
+  "A broker listener: its socket, the plist it was made from, and its current
+TLS-OPTIONS (NIL for plain TCP)."
+  (socket nil :read-only t)
+  (spec nil :read-only t)
+  (host nil :read-only t)
+  (port nil :read-only t)               ; the local port, kept after closing
+  ;; Replaced by RELOAD-LISTENER-TLS; read with LISTENER-TLS.
+  (%tls nil)
+  (lock (bt:make-lock "mqtt5 listener") :read-only t)
+  (open t)
+  (thread nil))
+
+(defmethod print-object ((l listener) stream)
+  (print-unreadable-object (l stream :type t :identity t)
+    (format stream "~a:~a~:[~; TLS~]~:[~; WebSocket~]~:[ closed~;~]"
+            (listener-host l) (listener-port l) (listener-%tls l)
+            (getf (listener-spec l) :websocket) (listener-open l))))
+
+(defun listener-tls (listener)
+  "The TLS-OPTIONS new connections to LISTENER are handshaken with, or NIL for a
+plain TCP listener."
+  (bt:with-lock-held ((listener-lock listener))
+    (listener-%tls listener)))
+
+(defun accept-loop (broker listener)
+  (loop with socket = (listener-socket listener)
+        while (and (broker-running broker) (listener-open listener))
         do (handler-case
-               (when (usocket:wait-for-input listener :timeout 0.25 :ready-only t)
-                 (let ((sock (usocket:socket-accept listener :element-type 'octet)))
+               (when (usocket:wait-for-input socket :timeout 0.25 :ready-only t)
+                 (let ((sock (usocket:socket-accept socket :element-type 'octet))
+                       ;; Read per connection: RELOAD-LISTENER-TLS may have
+                       ;; replaced it.
+                       (tls (listener-tls listener))
+                       (spec (listener-spec listener)))
                    (when sock
                      (count-stat broker connections-accepted)
                      (if (reserve-pending broker)
@@ -1533,9 +1567,46 @@ are already; then return NIL, logging at most once a second."
                          (progn (count-stat broker connections-rejected)
                                 (ignore-errors (usocket:socket-close sock)))))))
              (error (e)
-               (when (broker-running broker)
+               (when (and (broker-running broker) (listener-open listener))
                  (log-event :warn "accept failed: ~a" e)
                  (sleep 0.1))))))
+
+(defun open-broker-listener (broker spec)
+  "Open a listener from SPEC, a listener plist, start accepting on it and add
+it to the broker's listeners. Its TLS files are loaded and checked before the
+socket is opened. Signals an error, leaving nothing open, if the broker is not
+running or the listener cannot be opened."
+  (destructuring-bind (&key (host "0.0.0.0") (port 1883) tls websocket allowed-origins
+                         trust-proxy)
+      spec
+    (declare (ignore allowed-origins trust-proxy))  ; read by SERVE-CONNECTION
+    (let* ((tls (and tls (prepare-server-tls tls)))
+           (listener (%make-listener (open-listener host port) spec host tls))
+           (added nil))
+      (unwind-protect
+           (progn
+             (setf (listener-thread listener)
+                   (spawn (format nil "mqtt5 broker accept ~d" (listener-port listener))
+                          (lambda () (accept-loop broker listener))))
+             (with-broker-lock (broker)
+               (unless (broker-running broker)
+                 (error 'mqtt-error :message "broker is not running"))
+               (setf (broker-listener-list broker)
+                     (append (broker-listener-list broker) (list listener))
+                     added t))
+             (log-event :info "listening on ~a:~d~:[~; (TLS)~]~:[~; (WebSocket)~]"
+                        host (listener-port listener) tls websocket)
+             listener)
+        (unless added
+          (close-broker-listener listener))))))
+
+(defun close-broker-listener (listener)
+  "Stop LISTENER's accept thread and close its socket. Connections it accepted
+are not affected. Must not be called with the broker lock held: the accept
+thread takes it."
+  (setf (listener-open listener) nil)
+  (join-quietly (listener-thread listener))
+  (ignore-errors (usocket:socket-close (listener-socket listener))))
 
 (defun housekeeping-loop (broker)
   (with-broker-lock (broker)
@@ -1621,20 +1692,7 @@ broker with a store first loads its state from it."
                           (declare (ignore e))
                           (ignore-errors (stop-broker broker)))))
     (dolist (spec (broker-listener-specs broker))
-      (destructuring-bind (&key (host "0.0.0.0") (port 1883) tls websocket allowed-origins
-                             trust-proxy)
-          spec
-        (declare (ignore allowed-origins trust-proxy))  ; read by SERVE-CONNECTION
-        (let* ((tls (and tls (ensure-tls-options tls)))
-               (listener (open-listener host port)))
-          (when tls (find-tls-backend (tls-options-backend tls)))
-          (push (list listener spec) (broker-listeners broker))
-          (push (spawn (format nil "mqtt5 broker accept ~d" (listener-port listener))
-                       (lambda () (accept-loop broker listener tls spec)))
-                (broker-threads broker))
-          (log-event :info "listening on ~a:~d~:[~; (TLS)~]~:[~; (WebSocket)~]"
-                     host (listener-port listener) tls websocket))))
-    (setf (broker-listeners broker) (nreverse (broker-listeners broker)))
+      (open-broker-listener broker spec))
     (push (spawn "mqtt5 broker housekeeping" (lambda () (housekeeping-loop broker)))
           (broker-threads broker))
     (push (spawn "mqtt5 broker local delivery" (lambda () (local-delivery-loop broker)))
@@ -1672,9 +1730,9 @@ reconnect within their will delay."
       (cv-broadcast (broker-cv broker)))
     (mapc #'join-quietly (broker-threads broker))
     (setf (broker-threads broker) nil)
-    (dolist (l (broker-listeners broker))
-      (ignore-errors (usocket:socket-close (first l))))
-    (setf (broker-listeners broker) nil)
+    (mapc #'close-broker-listener
+          (with-broker-lock (broker)
+            (shiftf (broker-listener-list broker) nil)))
     ;; Give connections a moment to flush their DISCONNECT, then force.
     (let ((deadline (+ (now) timeout)))
       (loop while (and (< (now) deadline)
@@ -1700,7 +1758,68 @@ reconnect within their will delay."
 
 (defun broker-listener-port (broker &optional (index 0))
   "The local port of the INDEXth listener (useful with port 0)."
-  (listener-port (first (nth index (broker-listeners broker)))))
+  (listener-port (nth index (broker-listeners broker))))
+
+;;; Listeners at run time
+
+(defun broker-listeners (broker)
+  "The broker's open listeners, in the order they were opened: those of
+MAKE-BROKER's :LISTENERS, then those ADD-BROKER-LISTENER added."
+  (with-broker-lock (broker)
+    (copy-list (broker-listener-list broker))))
+
+(defun find-broker-listener (broker listener)
+  "The open listener LISTENER designates: a LISTENER, or a local port number.
+Signals an error if there is none."
+  (or (with-broker-lock (broker)
+        (find-if (lambda (l)
+                   (if (integerp listener)
+                       (eql listener (listener-port l))
+                       (eq listener l)))
+                 (broker-listener-list broker)))
+      (error 'mqtt-error :message (format nil "no open listener ~a" listener))))
+
+(defun add-broker-listener (broker &rest spec &key host port tls websocket allowed-origins
+                                                   trust-proxy)
+  "Open another listener on a running broker and return it. The arguments are
+those of a listener plist in MAKE-BROKER's :LISTENERS. A TLS listener's
+certificate, key and CA files are loaded and checked first; if they are
+unusable, or the port cannot be bound, this signals an error and opens
+nothing. Listeners added at run time are not reopened by a later START-BROKER."
+  (declare (ignore host port tls websocket allowed-origins trust-proxy))
+  (unless (broker-running broker)
+    (error 'mqtt-error :message "broker is not running"))
+  (open-broker-listener broker spec))
+
+(defun remove-broker-listener (broker listener)
+  "Stop accepting connections on LISTENER (a LISTENER or its local port) and
+close its socket. Connections it already accepted continue: close them with
+BROKER-DISCONNECT-CLIENT if they should end too. Returns the listener."
+  (let ((l (find-broker-listener broker listener)))
+    (with-broker-lock (broker)
+      (setf (broker-listener-list broker) (remove l (broker-listener-list broker))))
+    (close-broker-listener l)
+    (log-event :info "stopped listening on ~a:~d" (listener-host l) (listener-port l))
+    l))
+
+(defun reload-listener-tls (broker listener &optional tls)
+  "Replace the TLS settings of LISTENER (a LISTENER or its local port) for
+connections accepted from now on; connections already established, and
+handshakes already under way, keep the settings they started with. TLS is T, a
+TLS-OPTIONS or a plist of MAKE-TLS-OPTIONS arguments; NIL reads the current
+settings' files again, as after a certificate was renewed in place. The new
+certificate, key and CA files are loaded and checked before the swap: if they
+are unusable this signals an error and the old settings stay in force.
+Returns the new TLS-OPTIONS."
+  (let* ((l (find-broker-listener broker listener))
+         (old (listener-tls l)))
+    (unless old
+      (error 'mqtt-error :message (format nil "~a is not a TLS listener" l)))
+    (let ((new (prepare-server-tls (or tls old))))
+      (bt:with-lock-held ((listener-lock l))
+        (setf (listener-%tls l) new))
+      (log-event :info "reloaded TLS settings of ~a:~d" (listener-host l) (listener-port l))
+      new)))
 
 (defun broker-retained-count (broker)
   (with-broker-lock (broker) (hash-table-count (broker-retained broker))))

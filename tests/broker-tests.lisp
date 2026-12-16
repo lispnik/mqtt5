@@ -920,3 +920,45 @@ socket buffers."
       (is (eql 1048576 (client-server-property c :maximum-packet-size)))
       (signals packet-too-large
         (publish c "t" (make-array 1100000 :element-type '(unsigned-byte 8)))))))
+
+(test listeners-added-and-removed-at-run-time
+  (with-test-broker ()
+    (let* ((first-listener (find-broker-listener *broker* *port*))
+           (l (add-broker-listener *broker* :host "127.0.0.1" :port 0))
+           (port (listener-port l)))
+      (is (equal (list first-listener l) (broker-listeners *broker*)))
+      (is (eq l (find-broker-listener *broker* port)))
+      (is (equal "127.0.0.1" (listener-host l)))
+      (is (null (listener-tls l)))
+      (with-test-client (sub :client-id "on-first")
+        (subscribe sub "added/#" :qos 1)
+        (let ((c (make-client :host "127.0.0.1" :port port :client-id "on-added")))
+          (connect c)
+          (unwind-protect
+               (progn
+                 (publish c "added/1" "one" :qos 1)
+                 (is (equal '("one") (payloads (receive-all sub))))
+                 (is (eq l (remove-broker-listener *broker* port)))
+                 (is (equal (list first-listener) (broker-listeners *broker*)))
+                 (signals mqtt-error (find-broker-listener *broker* port))
+                 (signals mqtt-error (remove-broker-listener *broker* port))
+                 ;; No longer accepting...
+                 (signals error (connect (make-client :host "127.0.0.1" :port port
+                                                      :client-id "too-late"
+                                                      :connect-timeout 2)))
+                 ;; ...but the connection it accepted continues.
+                 (is (connectedp c))
+                 (publish c "added/2" "two" :qos 1)
+                 (is (equal '("two") (payloads (receive-all sub)))))
+            (disconnect c))))
+      ;; The remaining listener still accepts.
+      (with-test-client (c :client-id "after-removal")
+        (is (connectedp c))))))
+
+(test add-listener-needs-running-broker
+  (let ((b (make-broker :listeners '((:host "127.0.0.1" :port 0)))))
+    (signals mqtt-error (add-broker-listener b :host "127.0.0.1" :port 0))
+    (start-broker b)
+    (stop-broker b)
+    (is (null (broker-listeners b)))
+    (signals mqtt-error (add-broker-listener b :host "127.0.0.1" :port 0))))

@@ -148,7 +148,9 @@ STREAM-VAR) in a thread while BODY runs."
 
 (defun ensure-pki ()
   "Create a CA, a server certificate for localhost/127.0.0.1 and a client
-certificate with openssl. Returns the directory, or NIL without openssl."
+certificate with openssl, plus a rogue CA and client certificate, and a second
+CA (ca2) with a second server certificate (server2, CN localhost-2). Returns
+the directory, or NIL without openssl."
   (or *pki-dir*
       (when (program-available-p "openssl")
         (let* ((dir (uiop:ensure-directory-pathname
@@ -175,6 +177,11 @@ openssl req -x509 -new -key rogue-ca.key -sha256 -days 365 -subj '/CN=rogue CA' 
 openssl ecparam -name prime256v1 -genkey -noout -out rogue-client.key
 openssl req -new -key rogue-client.key -subj '/CN=mqtt5-client' -out rogue-client.csr
 openssl x509 -req -in rogue-client.csr -CA rogue-ca.crt -CAkey rogue-ca.key -CAcreateserial -days 365 -sha256 -extfile client.ext -out rogue-client.crt
+openssl ecparam -name prime256v1 -genkey -noout -out ca2.key
+openssl req -x509 -new -key ca2.key -sha256 -days 365 -subj '/CN=mqtt5 test CA 2' -out ca2.crt -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
+openssl ecparam -name prime256v1 -genkey -noout -out server2.key
+openssl req -new -key server2.key -subj '/CN=localhost-2' -out server2.csr
+openssl x509 -req -in server2.csr -CA ca2.crt -CAkey ca2.key -CAcreateserial -days 365 -sha256 -extfile server.ext -out server2.crt
 chmod 755 . ; chmod 644 *" d))
            :output nil :error-output nil)
           (setf *pki-dir* dir)))))

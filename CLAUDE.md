@@ -68,6 +68,8 @@ Transport rules that the client and broker both rely on:
 - Only the reader thread calls `transport-close`, after its loop ends. Other threads call `transport-shutdown` to wake it, optionally passing a condition saying why, which the client reports to `:on-disconnect`.
 - A send can block forever on a peer that stops reading, and the client sends while holding its lock. `watch-writes` registers a transport with a process-wide watchdog thread that shuts it down when a send makes no progress for its write timeout; both the client and the broker use it. Don't add a blocking send that bypasses `transport-send-octets`.
 
+A backend also implements `tls-backend-prepare-server`, which loads and checks a listener's certificate, key and CA files (signalling if they are unusable or the key does not match) and returns the state its server handshakes use. That state lives in the `tls-options` object (`server-state`, via `server-tls-state`), so it is loaded once per options object. To pick up new files, `prepare-server-tls` makes a fresh copy and prepares it; the broker's listeners (`listener` structures, each with its own accept thread) get theirs that way, and `reload-listener-tls` swaps a listener's options under the listener's lock. The accept thread reads them once per accepted connection, so a reload affects new handshakes only. Never reuse one options object for reloaded files.
+
 The core never references cl+ssl or pure-tls symbols. Keep it that way so `mqtt5` loads without either.
 
 Pitfalls:
@@ -83,7 +85,7 @@ QoS 1/2 publishes, subscribes, unsubscribes, re-authentication and requests are 
 
 ### Broker threading
 
-One accept thread per listener, a reader and a writer thread per connection, and one housekeeping thread (keep alive, will delays, session expiry). A single broker lock guards sessions, subscriptions and retained messages; the sections of `broker.lisp` marked "broker lock held" assume the caller holds it. Outbound packets are queued to the connection's writer thread, so a slow subscriber never blocks a publisher. State is in memory, mirrored to the store if the broker has one.
+One accept thread per listener (listeners can be added and removed while the broker runs), a reader and a writer thread per connection, and one housekeeping thread (keep alive, will delays, session expiry). A single broker lock guards sessions, subscriptions and retained messages; the sections of `broker.lisp` marked "broker lock held" assume the caller holds it. Outbound packets are queued to the connection's writer thread, so a slow subscriber never blocks a publisher. State is in memory, mirrored to the store if the broker has one.
 
 ### Persistence rules
 
