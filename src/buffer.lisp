@@ -17,7 +17,9 @@
 
 (defun obuf-octets (obuf)
   (let ((v (make-octets (fill-pointer obuf))))
-    (replace v obuf)
+    (sb-kernel:with-array-data ((data obuf) (offset) (end))
+      (declare (ignore end))
+      (replace v (the octets data) :start2 offset :end2 (+ offset (fill-pointer obuf))))
     v))
 
 (declaim (inline put-u8))
@@ -58,7 +60,26 @@
   buf)
 
 (defun put-octets (buf octets &key (start 0) (end (length octets)))
-  (loop for i from start below end do (put-u8 buf (aref octets i)))
+  ;; One block copy rather than a VECTOR-PUSH-EXTEND per octet: payloads are
+  ;; most of what the broker encodes, often under its lock.
+  (let* ((fill (fill-pointer buf))
+         (new-fill (+ fill (- end start))))
+    (when (> new-fill (array-dimension buf 0))
+      (adjust-array buf (max new-fill (* 2 (array-dimension buf 0)))))
+    (setf (fill-pointer buf) new-fill)
+    (sb-kernel:with-array-data ((data buf) (offset) (data-end))
+      (declare (ignore data-end))
+      (typecase octets
+        (octets
+         (replace (the octets data) octets :start1 (+ offset fill) :start2 start :end2 end))
+        ((array octet (*))              ; another output buffer
+         (sb-kernel:with-array-data ((source octets) (source-offset) (source-end))
+           (declare (ignore source-end))
+           (replace (the octets data) (the octets source)
+                    :start1 (+ offset fill)
+                    :start2 (+ source-offset start) :end2 (+ source-offset end))))
+        (t
+         (replace data octets :start1 (+ offset fill) :start2 start :end2 end)))))
   buf)
 
 (defun put-binary (buf octets)
