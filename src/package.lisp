@@ -124,6 +124,9 @@
    #:broker-clients
    #:broker-session-ids
    #:broker-disconnect-client
+   #:broker-redirect-clients
+   #:broker-redirect
+   #:broker-redirect-permanent
    #:broker-delete-session
    #:broker-retained-messages
    #:broker-clear-retained
@@ -149,6 +152,7 @@
    #:connection-peer-port
    #:connection-peer-certificate
    #:connection-connected-at
+   #:connection-connect-properties
    #:connection-websocket-target
    #:connection-websocket-headers
    #:connection-websocket-header

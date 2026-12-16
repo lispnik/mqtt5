@@ -227,7 +227,8 @@ stays registered, so a late acknowledgement still completes it.
 
 While a hook runs, `mqtt5:*connection*` is the client's connection, readable
 with `connection-client-id`, `connection-username`, `connection-peer-address`,
-`connection-peer-port`, `connection-connected-at` (a universal time) and
+`connection-peer-port`, `connection-connected-at` (a universal time),
+`connection-connect-properties` (the CONNECT packet's properties, a plist) and
 `connection-peer-certificate`. With a TLS listener that receives a client
 certificate, the last returns a `peer-certificate` with
 `peer-certificate-common-names` and `peer-certificate-fingerprint` (SHA-256
@@ -245,6 +246,57 @@ An error signalled by `authenticate`, `enhanced-authenticate`,
 `authorize-publish` or `authorize-subscribe` is logged and answered with `#x80`
 (Unspecified error): the CONNACK refuses the connection, or the PUBACK or
 SUBACK entry refuses that one request, and the client stays connected.
+
+`authenticate` may return a plist of CONNACK properties as a second value,
+and `enhanced-authenticate` as a fourth (with `:success` or a refusing reason
+code). A refusal can explain itself, and an accepted client can be told more:
+
+```lisp
+:authenticate (lambda (client-id username password)
+                (cond ((banned-p username)
+                       (values #x8A '(:reason-string "banned until Monday"
+                                      :user-properties (("retry-after" . "2026-12-21")))))
+                      ((check-password username password)
+                       (values t '(:server-keep-alive 30
+                                   :user-properties (("tier" . "gold")))))))
+```
+
+| Property | On |
+| --- | --- |
+| `:reason-string`, `:user-properties` | any CONNACK |
+| `:server-reference` | a `#x9C` (Use another server) or `#x9D` (Server moved) refusal |
+| `:server-keep-alive` | success; the broker enforces it |
+| `:session-expiry-interval` | success; still capped by `:maximum-session-expiry-interval` |
+| `:response-information` | success; sent only if the client asked for it (MQTT-3.1.2-28) |
+
+The broker sets the other CONNACK properties itself. Any other property, a
+malformed value, or a reason code CONNACK cannot carry refuses the client with
+`#x80` and logs the hook's mistake. A client that sets Request Problem
+Information to 0 gets no reason string or user properties (MQTT-3.1.2-29), and
+both are left out rather than exceed the client's maximum packet size
+(MQTT-3.2.2-19, MQTT-3.2.2-20).
+
+Server redirection (4.11) sends clients to another broker, which our client
+follows with `use-server-reference` or, for a DISCONNECT, by auto-reconnecting
+there:
+
+```lisp
+;; Refuse every client that authenticates with #x9C and a Server Reference
+;; (#x9D, Server moved, with :redirect-permanent t).
+(mqtt5:make-broker :redirect "other.example.com:1883")
+
+;; Drain a running broker: refer new clients, then move the connected ones.
+(setf (mqtt5:broker-redirect *broker*) "other.example.com:1883")
+(mqtt5:broker-redirect-clients *broker* "other.example.com:1883"
+                               :reason-string "maintenance")
+
+;; One client, permanently.
+(mqtt5:broker-disconnect-client *broker* "sensor-7" :reason-code #x9D
+                                :server-reference "new.example.com")
+```
+
+The authentication hook can redirect particular clients by refusing with
+`#x9C` or `#x9D` and a `:server-reference`.
 
 Notification hooks run after the event, outside the broker lock, so they may
 call the broker API. Errors they signal are logged.
@@ -276,7 +328,9 @@ Administration:
 | --- | --- |
 | `broker-clients` | Connections of the connected clients, oldest first |
 | `broker-session-ids` | Client identifiers of all sessions, connected or not |
-| `broker-disconnect-client` | Disconnect a client (DISCONNECT `#x98` by default); the session stays |
+| `broker-disconnect-client` | Disconnect a client (DISCONNECT `#x98` by default, `#x9C` with `:server-reference`; optional `:reason-string`); the session stays |
+| `broker-redirect-clients` | Disconnect every connected client with `#x9C` (or `#x9D` with `:permanent t`) and a Server Reference |
+| `broker-redirect`, `broker-redirect-permanent` | The Server Reference new clients are refused with (`setf`-able; `nil` for none) |
 | `broker-delete-session` | Discard a session, disconnecting its client |
 | `broker-retained-messages` | Retained messages matching a filter (default `#`) |
 | `broker-clear-retained` | Delete the retained messages matching a filter |
@@ -365,6 +419,9 @@ Supported:
   QoS, server keep alive and keep-alive enforcement.
 - **Authentication:** enhanced authentication and re-authentication
   (`:enhanced-authenticate`).
+- **CONNACK from hooks and server redirection:** reason strings, user
+  properties and server keep alive from the authentication hook; Server
+  Reference in CONNACK and DISCONNECT (4.11).
 - **Protocol errors:** CONNACK/DISCONNECT reason codes for errors. MQTT 3.1.1
   clients are refused with a 3.1.1-format CONNACK they can read.
 
@@ -587,7 +644,7 @@ client.
 
 ## Tests
 
-`make test` runs 1006 checks:
+`make test` runs 1070 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.

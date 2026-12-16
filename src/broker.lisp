@@ -130,6 +130,10 @@ broker lock, by connection threads, so they are words updated atomically."
    (on-connect :initarg :on-connect :reader broker-on-connect)
    (on-disconnect :initarg :on-disconnect :reader broker-on-disconnect)
    (on-publish :initarg :on-publish :reader broker-on-publish)
+   ;; Server redirection (4.11): a Server Reference every new client is
+   ;; refused with, 0x9C (Use another server) or, if permanent, 0x9D.
+   (redirect :initarg :redirect :accessor broker-redirect)
+   (redirect-permanent :initarg :redirect-permanent :accessor broker-redirect-permanent)
    ;; Resource limits; NIL is unlimited.
    (max-connections :initarg :max-connections :reader broker-max-connections)
    (max-sessions :initarg :max-sessions :reader broker-max-sessions)
@@ -180,6 +184,8 @@ broker lock, by connection threads, so they are words updated atomically."
    :on-connect nil
    :on-disconnect nil
    :on-publish nil
+   :redirect nil
+   :redirect-permanent nil
    :max-connections nil
    :max-sessions nil
    :max-subscriptions nil
@@ -206,7 +212,7 @@ broker lock, by connection threads, so they are words updated atomically."
                                         max-subscriptions max-retained-messages
                                         max-topic-levels max-publish-rate
                                         max-pending-connections write-timeout sys-interval
-                                        store on-store-error)
+                                        store on-store-error redirect redirect-permanent)
   "Create a broker. START-BROKER opens its listeners.
 
 LISTENERS   List of listener plists: (:port P [:host H] [:tls TLS-OPTIONS]
@@ -250,6 +256,12 @@ STORE       Where to keep state across restarts: a store from
 ON-STORE-ERROR  (lambda (condition)) when the store fails, for example when
             the disk fills. The broker then keeps running from memory but
             refuses QoS 1/2 PUBLISHes with 0x80 (Unspecified error).
+REDIRECT    A Server Reference (4.11), such as \"other.example.com:1883\":
+            every client that authenticates is refused with it and 0x9C (Use
+            another server), or 0x9D (Server moved) if REDIRECT-PERMANENT. Both
+            can be changed with SETF of BROKER-REDIRECT and
+            BROKER-REDIRECT-PERMANENT; BROKER-REDIRECT-CLIENTS moves the
+            clients already connected.
 
 Resource limits (NIL means unlimited). A client that would exceed one gets
 reason code 0x97 (Quota exceeded): in CONNACK, SUBACK, or PUBACK/PUBREC; a
@@ -269,9 +281,23 @@ BROKER-PUBLISH and BROKER-SUBSCRIBE are not limited.
 Hooks:
 AUTHENTICATE  (lambda (client-id username password)) -> T to accept, NIL to
             refuse with 0x86, or a reason code. PASSWORD is octets or NIL.
+            An optional second value is a plist of CONNACK properties (see
+            below).
 ENHANCED-AUTHENTICATE  (lambda (client-id method data state)) -> (values
-            status response-data new-state), STATUS one of :SUCCESS
-            :CONTINUE :FAIL (or a reason code). STATE starts as NIL.
+            status response-data new-state [connack-properties]), STATUS one
+            of :SUCCESS :CONTINUE :FAIL (or a reason code). STATE starts as
+            NIL. CONNACK-PROPERTIES applies to :SUCCESS and to a refusing
+            reason code.
+            CONNACK properties: :REASON-STRING and :USER-PROPERTIES on any
+            CONNACK; :SERVER-REFERENCE with 0x9C or 0x9D, to send the client
+            elsewhere (4.11); and on success :SERVER-KEEP-ALIVE,
+            :SESSION-EXPIRY-INTERVAL (still capped by
+            MAXIMUM-SESSION-EXPIRY-INTERVAL) and :RESPONSE-INFORMATION
+            (sent only if the client asked for it). Other properties, or a
+            code CONNACK cannot carry, refuse the client with 0x80. A client
+            that set Request Problem Information to 0 gets no reason string or
+            user properties. CONNECTION-CONNECT-PROPERTIES gives the CONNECT
+            packet's properties.
 AUTHORIZE-PUBLISH  (lambda (client-id username topic qos retain)) -> boolean.
 AUTHORIZE-SUBSCRIBE  (lambda (client-id username filter qos)) -> NIL to deny,
             T to grant, or a maximum QoS to grant.
@@ -292,7 +318,8 @@ they may call the broker API; errors they signal are logged."
                    max-send-queue on-connect on-disconnect on-publish max-connections
                    max-sessions max-subscriptions max-retained-messages max-topic-levels
                    max-publish-rate max-pending-connections write-timeout sys-interval
-                   store on-store-error))
+                   store on-store-error redirect-permanent))
+  (check-type redirect (or null string))
   (apply #'make-instance 'broker initargs))
 
 (defmacro with-broker-lock ((broker) &body body)
@@ -331,7 +358,9 @@ they may call the broker API; errors they signal are logged."
    ;; Counted in the broker's PENDING-COUNT until CONNECT is accepted.
    (pending :initform t :accessor conn-pending)
    ;; When a requested close is forced if the writer has not finished it.
-   (close-deadline :initform nil :accessor conn-close-deadline)))
+   (close-deadline :initform nil :accessor conn-close-deadline)
+   ;; The CONNECT packet's properties.
+   (connect-properties :initform nil :accessor conn-connect-properties)))
 
 (defvar *connection* nil
   "While a broker hook runs, the connection of the client concerned.")
@@ -361,6 +390,11 @@ joined with commas."
 (defun connection-connected-at (connection)
   "When the client's CONNECT was accepted, as a universal time, or NIL."
   (conn-connected-at connection))
+
+(defun connection-connect-properties (connection)
+  "The properties of the client's CONNECT packet, as a plist: for example
+:REQUEST-RESPONSE-INFORMATION, :SESSION-EXPIRY-INTERVAL or :USER-PROPERTIES."
+  (conn-connect-properties connection))
 
 (defun call-hook (name fn &rest args)
   "Call a user hook, logging rather than propagating its errors."
@@ -395,7 +429,10 @@ rather than dropping the connection unexplained."
 (defun conn-send (conn packet-or-octets)
   "Queue PACKET-OR-OCTETS (or :CLOSE) for the connection's writer. With a
 store, the writer holds it until every record appended so far is durable: a
-packet never reports state that a crash could still lose."
+packet never reports state that a crash could still lose. A CONNACK or
+DISCONNECT loses what the client does not want (FIT-FOR-CLIENT)."
+  (when (typep packet-or-octets '(or connack-packet disconnect-packet))
+    (fit-for-client conn packet-or-octets))
   (let* ((store (broker-store (conn-broker conn)))
          (lsn (and store (store-pending-lsn store))))
     (mailbox-put (conn-outbox conn)
@@ -704,29 +741,128 @@ that leaves wills."
 ;;; CONNECT
 
 (defun refuse (conn reason-code &optional reason-string)
+  (refuse-with conn reason-code (when reason-string (list :reason-string reason-string))))
+
+(defun problem-information-allowed-p (conn)
+  "False if the client set Request Problem Information to 0. The spec lets a
+server still send a Reason String and User Properties in CONNACK and DISCONNECT
+(MQTT-3.1.2-29), but the client said it does not want them, so we leave them
+out."
+  (not (eql 0 (getf (conn-connect-properties conn) :request-problem-information))))
+
+(defun fit-for-client (conn packet)
+  "Leave out of PACKET (a CONNACK or DISCONNECT) what the client does not
+want: the Reason String and User Properties if it asked for no problem
+information, and otherwise the Reason String, then the User Properties, if the
+packet would exceed the client's Maximum Packet Size (MQTT-3.2.2-19,
+MQTT-3.2.2-20, MQTT-3.14.2-3, MQTT-3.14.2-4). Returns PACKET."
+  (let ((max (getf (conn-connect-properties conn) :maximum-packet-size)))
+    (flet ((drop (key)
+             (setf (packet-properties packet) (plist-remove (packet-properties packet) key))))
+      (unless (problem-information-allowed-p conn)
+        (drop :reason-string)
+        (drop :user-properties))
+      (when max
+        (dolist (key '(:reason-string :user-properties))
+          (when (> (length (encode-packet packet)) max)
+            (drop key))))))
+  packet)
+
+(defun refuse-with (conn reason-code properties)
+  "Refuse the CONNECT with a CONNACK carrying REASON-CODE and PROPERTIES, then
+end the connection."
   (let ((broker (conn-broker conn)))
     (count-stat broker connects-refused)
     (when (= reason-code #x97) (count-stat broker quota-refusals)))
-  (conn-send conn (make-instance 'connack-packet
-                                 :reason-code reason-code
-                                 :properties (when reason-string
-                                               (list :reason-string reason-string))))
+  (conn-send conn (make-instance 'connack-packet :reason-code reason-code
+                                                 :properties properties))
   (error 'end-connection :reason-code reason-code))
+
+(defun redirect-code-p (code)
+  "0x9C (Use another server) and 0x9D (Server moved), the reason codes that
+send a client to the server a Server Reference names (4.11)."
+  (member code '(#x9C #x9D)))
+
+(defun check-hook-connack-properties (properties reason-code)
+  "Check the CONNACK PROPERTIES an authentication hook returned with
+REASON-CODE, and return them. Hooks may add a Reason String and User
+Properties to any CONNACK, a Server Reference to a 0x9C or 0x9D refusal (4.11),
+and to a successful CONNACK a Server Keep Alive (3.2.2.3.14), Session Expiry
+Interval (3.2.2.3.2) or Response Information (3.2.2.3.15). The broker sets the
+rest itself: the Assigned Client Identifier, the capabilities it enforces, and
+the authentication properties."
+  (flet ((bad (control &rest args)
+           (error 'mqtt-error
+                  :message (format nil "CONNACK properties from a hook: ~?" control args))))
+    (unless (and (listp properties) (evenp (length properties)))
+      (bad "not a property list: ~s" properties))
+    (loop for (key value) on properties by #'cddr
+          do (case key
+               ((:reason-string :response-information :server-reference)
+                (unless (stringp value) (bad "~s is not a string: ~s" key value)))
+               (:user-properties
+                (unless (and (listp value)
+                             (every (lambda (pair)
+                                      (and (consp pair) (stringp (car pair))
+                                           (stringp (cdr pair))))
+                                    value))
+                  (bad "~s is not a list of (name . value) strings: ~s" key value)))
+               (:server-keep-alive
+                (unless (typep value '(integer 0 65535)) (bad "bad ~s: ~s" key value)))
+               (:session-expiry-interval
+                (unless (typep value '(integer 0 #xFFFFFFFF)) (bad "bad ~s: ~s" key value)))
+               (t (bad "~s may not be set by a hook" key)))
+             (when (and (reason-code-error-p reason-code)
+                        (member key '(:response-information :server-keep-alive
+                                      :session-expiry-interval)))
+               (bad "~s on a refusal" key))
+             (when (and (eq key :server-reference) (not (redirect-code-p reason-code)))
+               ;; The Server Reference goes with 0x9C or 0x9D (4.11).
+               (bad ":server-reference with reason code 0x~2,'0x" reason-code)))
+    ;; Anything left that cannot be encoded, such as a string over 65535
+    ;; bytes or one with U+0000 (1.5.4).
+    (handler-case (encode-packet (make-instance 'connack-packet :reason-code reason-code
+                                                                :properties properties))
+      (error (e) (bad "~a" e)))
+    properties))
+
+(defun hook-refusal (conn reason-code properties)
+  "Refuse with REASON-CODE and PROPERTIES from an authentication hook. A code
+CONNACK cannot carry (3.2.2.2) or bad properties are the hook's error and get
+0x80 (Unspecified error)."
+  (unless (valid-reason-code-p reason-code :connack)
+    (log-event :error "broker authentication hook: 0x~2,'0x is not a CONNACK reason code"
+               reason-code)
+    (refuse conn #x80))
+  (refuse-with conn reason-code
+               (handler-case (check-hook-connack-properties properties reason-code)
+                 ;; Also a type error, from a dotted list.
+                 (error (e)
+                   (log-event :error "broker authentication hook: ~a" e)
+                   (refuse conn #x80)))))
+
+(defun hook-acceptance (conn properties)
+  "PROPERTIES from an authentication hook that accepted the client, checked.
+Bad properties refuse the client with 0x80 (Unspecified error)."
+  (handler-case (check-hook-connack-properties properties #x00)
+    (error (e)
+      (log-event :error "broker authentication hook: ~a" e)
+      (refuse conn #x80))))
 
 (defun run-enhanced-auth (conn client-id method data)
   "Drive an enhanced authentication exchange during CONNECT. Returns the
-response data for the CONNACK."
+response data for the CONNACK and the hook's CONNACK properties."
   (let ((fn (broker-enhanced-authenticate (conn-broker conn)))
         (state nil))
     (unless fn (refuse conn #x8C))
     (loop
-      (multiple-value-bind (status out new-state)
+      (multiple-value-bind (status out new-state connack-properties)
           (call-policy-hook :enhanced-authenticate fn client-id method data state)
         (setf state new-state)
         (case status
           (:success
            (setf (conn-auth-state conn) state)
-           (return out))
+           (return (values out (hook-acceptance conn connack-properties))))
           (:error (refuse conn #x80))
           (:continue
            (conn-send conn (make-instance 'auth-packet
@@ -742,7 +878,9 @@ response data for the CONNACK."
                           (equal (getf (packet-properties p) :authentication-method) method))
                (refuse conn #x82))
              (setf data (getf (packet-properties p) :authentication-data))))
-          (t (refuse conn (if (integerp status) status #x87))))))))
+          (t (if (and (integerp status) (reason-code-error-p status))
+                 (hook-refusal conn status connack-properties)
+                 (refuse conn #x87))))))))
 
 (defun will-from-connect (p)
   (when (connect-will-topic p)
@@ -785,25 +923,36 @@ allows short bursts."
          (client-id (connect-client-id p))
          (assigned nil)
          (method (getf props :authentication-method))
-         (auth-out nil))
+         (auth-out nil)
+         ;; CONNACK properties from the authentication hook.
+         (extra nil))
     (when (zerop (length client-id))
       (setf client-id (format nil "auto-~a" (random-hex 16))
             assigned t))
     (setf (conn-client-id conn) client-id
-          (conn-username conn) (connect-username p))
+          (conn-username conn) (connect-username p)
+          (conn-connect-properties conn) props)
     ;; Authentication
     (if method
         (progn
           (setf (conn-auth-method conn) method)
-          (setf auth-out (run-enhanced-auth conn client-id method
-                                            (getf props :authentication-data))))
+          (multiple-value-setq (auth-out extra)
+            (run-enhanced-auth conn client-id method (getf props :authentication-data))))
         (let ((fn (broker-authenticate broker)))
           (when fn
-            (let ((r (call-policy-hook :authenticate fn client-id (connect-username p)
-                                       (connect-password p))))
+            (multiple-value-bind (r connack-properties)
+                (call-policy-hook :authenticate fn client-id (connect-username p)
+                                  (connect-password p))
               (cond ((eq r :error) (refuse conn #x80))
-                    ((integerp r) (when (reason-code-error-p r) (refuse conn r)))
-                    ((not r) (refuse conn #x86)))))))
+                    ((not r) (hook-refusal conn #x86 connack-properties))
+                    ((reason-code-error-p r) (hook-refusal conn r connack-properties))
+                    (t (setf extra (hook-acceptance conn connack-properties))))))))
+    ;; Server redirection (4.11), after authentication so that only clients
+    ;; this broker accepts learn where to go.
+    (let ((reference (broker-redirect broker)))
+      (when reference
+        (refuse-with conn (if (broker-redirect-permanent broker) #x9D #x9C)
+                     (list :server-reference reference))))
     ;; Will
     (when (connect-will-topic p)
       (unless (valid-topic-name-p (connect-will-topic p)) (refuse conn #x90))
@@ -821,13 +970,17 @@ allows short bursts."
     ;; Negotiated parameters
     (let* ((requested-expiry (getf props :session-expiry-interval 0))
            (max-expiry (broker-maximum-session-expiry-interval broker))
-           (expiry (if max-expiry (min requested-expiry max-expiry) requested-expiry))
-           (server-ka (broker-server-keep-alive broker))
-           (keep-alive (or server-ka (connect-keep-alive p))))
+           (capped-expiry (if max-expiry (min requested-expiry max-expiry) requested-expiry))
+           (expiry (let ((e (getf extra :session-expiry-interval capped-expiry)))
+                     (if max-expiry (min e max-expiry) e)))
+           (server-ka (getf extra :server-keep-alive (broker-server-keep-alive broker)))
+           (keep-alive (or server-ka (connect-keep-alive p)))
+           (response-information (getf extra :response-information
+                                       (broker-response-information broker))))
       (setf (conn-receive-maximum conn) (getf props :receive-maximum 65535)
             (conn-maximum-packet-size conn) (getf props :maximum-packet-size)
             (conn-keep-alive conn) keep-alive
-            (conn-initial-session-expiry conn) expiry)
+            (conn-initial-session-expiry conn) capped-expiry)
       (multiple-value-bind (will will-delay) (will-from-connect p)
         (with-broker-lock (broker)
           (let* ((existing (gethash client-id (broker-sessions broker)))
@@ -901,13 +1054,17 @@ allows short bursts."
                            (list :server-keep-alive server-ka))
                          (when (/= expiry requested-expiry)
                            (list :session-expiry-interval expiry))
+                         ;; Only if requested (MQTT-3.1.2-28).
                          (when (and (eql 1 (getf props :request-response-information))
-                                    (broker-response-information broker))
-                           (list :response-information (broker-response-information broker)))
+                                    response-information)
+                           (list :response-information response-information))
                          (when method
                            (list* :authentication-method method
                                   (when auth-out
-                                    (list :authentication-data (payload-octets auth-out))))))))
+                                    (list :authentication-data (payload-octets auth-out)))))
+                         (loop for (key value) on extra by #'cddr
+                               when (member key '(:reason-string :user-properties))
+                                 append (list key value)))))
             (log-event :info "client ~a connected from ~a (session present: ~a)"
                        client-id (transport-peer (conn-transport conn)) present)
             (when present
@@ -1664,16 +1821,60 @@ them with the CONNECTION- functions."
     (sort (loop for id being the hash-keys of (broker-sessions broker) collect id)
           #'string<)))
 
-(defun broker-disconnect-client (broker client-id &key (reason-code #x98))
+(defun disconnect-properties (reason-code server-reference reason-string)
+  "The properties of a DISCONNECT the broker sends with REASON-CODE, checked."
+  (unless (valid-reason-code-p reason-code :disconnect)
+    (error 'mqtt-error
+           :message (format nil "0x~2,'0x is not a DISCONNECT reason code" reason-code)))
+  (when (and server-reference (not (redirect-code-p reason-code)))
+    ;; The Server Reference goes with 0x9C or 0x9D (4.11).
+    (error 'mqtt-error
+           :message (format nil "a server reference needs reason code 0x9C or 0x9D, not 0x~2,'0x"
+                            reason-code)))
+  (check-type server-reference (or null string))
+  (check-type reason-string (or null string))
+  (append (when server-reference (list :server-reference server-reference))
+          (when reason-string (list :reason-string reason-string))))
+
+(defun disconnect-connection (conn reason-code properties)
+  "Send a DISCONNECT with REASON-CODE and PROPERTIES, then close."
+  (conn-send conn (make-instance 'disconnect-packet :reason-code reason-code
+                                                    :properties properties))
+  (conn-close conn))
+
+(defun broker-disconnect-client (broker client-id &key server-reference
+                                                       (reason-code
+                                                        (if server-reference #x9C #x98))
+                                                       reason-string)
   "Disconnect CLIENT-ID with a DISCONNECT carrying REASON-CODE (default 0x98,
-Administrative action). Its session continues as its session expiry says, and
-its will is published. Returns true if the client was connected."
-  (with-broker-lock (broker)
-    (let* ((session (gethash client-id (broker-sessions broker)))
-           (conn (and session (live-connection session))))
-      (when conn
-        (conn-close conn reason-code)
-        t))))
+Administrative action) and optional REASON-STRING. Its session continues as its
+session expiry says, and its will is published. Returns true if the client was
+connected.
+
+SERVER-REFERENCE sends the client to another server (4.11): REASON-CODE is
+then 0x9C (Use another server, the default) or 0x9D (Server moved)."
+  (let ((properties (disconnect-properties reason-code server-reference reason-string)))
+    (with-broker-lock (broker)
+      (let* ((session (gethash client-id (broker-sessions broker)))
+             (conn (and session (live-connection session))))
+        (when conn
+          (disconnect-connection conn reason-code properties)
+          t)))))
+
+(defun broker-redirect-clients (broker server-reference &key permanent reason-string)
+  "Send every connected client to another server (4.11): disconnect it with a
+DISCONNECT carrying SERVER-REFERENCE and 0x9C (Use another server) or, if
+PERMANENT, 0x9D (Server moved). To drain a broker, set BROKER-REDIRECT first so
+that clients connecting afterwards are sent there too. Returns how many clients
+were disconnected."
+  (let* ((reason-code (if permanent #x9D #x9C))
+         (properties (disconnect-properties reason-code server-reference reason-string)))
+    (with-broker-lock (broker)
+      (let ((conns (loop for c being the hash-keys of (broker-connections broker)
+                         when (eq (conn-state c) :connected) collect c)))
+        (dolist (conn conns)
+          (disconnect-connection conn reason-code properties))
+        (length conns)))))
 
 (defun broker-delete-session (broker client-id)
   "Discard CLIENT-ID's session, disconnecting the client (0x98) if it is
