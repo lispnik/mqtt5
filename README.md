@@ -470,7 +470,7 @@ unmasked frame, or that does not finish the handshake within
 
 ## Tests
 
-`make test` runs 844 checks:
+`make test` runs 849 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.
