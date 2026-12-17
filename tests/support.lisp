@@ -137,25 +137,40 @@
 
 ;;; A scripted fake server, for client edge cases our broker never produces.
 
+(defun accept-unless-stopped (listener stopped)
+  "Accept a connection on LISTENER, or return NIL once STOPPED (a function of
+no arguments) returns true. Whoever stops the accepting thread must join it
+before closing LISTENER: on Linux, closing a listening socket does not wake a
+thread blocked in accept, and once its descriptor is reused that thread
+accepts connections meant for someone else, such as a broker in a later test."
+  (loop
+    (when (funcall stopped) (return nil))
+    (when (usocket:wait-for-input listener :timeout 0.1 :ready-only t)
+      (return (usocket:socket-accept listener :element-type '(unsigned-byte 8))))))
+
 (defmacro with-fake-server ((port-var stream-var) script &body body)
   "Accept one connection on a free port and run SCRIPT (forms using
 STREAM-VAR) in a thread while BODY runs."
-  (let ((listener (gensym)) (thread (gensym)) (sock (gensym)))
+  (let ((listener (gensym)) (thread (gensym)) (sock (gensym)) (done (gensym)))
     `(let* ((,listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t
                                                             :element-type '(unsigned-byte 8)))
             (,port-var (usocket:get-local-port ,listener))
+            (,done nil)
             (,thread (bt:make-thread
                       (lambda ()
-                        (let ((,sock (usocket:socket-accept ,listener
-                                                            :element-type '(unsigned-byte 8))))
-                          (unwind-protect
-                               (let ((,stream-var (usocket:socket-stream ,sock)))
-                                 (ignore-errors ,script))
-                            (ignore-errors (usocket:socket-close ,sock)))))
+                        (let ((,sock (accept-unless-stopped ,listener (lambda () ,done))))
+                          (when ,sock
+                            (unwind-protect
+                                 (let ((,stream-var (usocket:socket-stream ,sock)))
+                                   (ignore-errors ,script))
+                              (ignore-errors (usocket:socket-close ,sock))))))
                       :name "fake server")))
        (unwind-protect (progn ,@body)
-         (ignore-errors (usocket:socket-close ,listener))
-         (mqtt5::join-quietly ,thread 3)))))
+         ;; See ACCEPT-UNLESS-STOPPED: the listener is closed only after the
+         ;; thread has stopped accepting.
+         (setf ,done t)
+         (mqtt5::join-quietly ,thread 3)
+         (ignore-errors (usocket:socket-close ,listener))))))
 
 (defun fake-accept (stream &rest connack-initargs)
   "Read CONNECT and answer with CONNACK."

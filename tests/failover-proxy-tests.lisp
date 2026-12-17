@@ -158,7 +158,9 @@
   (connection-threads '())
   ;; What clients asked for: (address-type host port), address type :http,
   ;; or SOCKS5's 1 (IPv4), 3 (domain name) or 4 (IPv6).
-  (requests '()))
+  (requests '())
+  ;; Set by STOP-TEST-PROXY to end the accept thread.
+  (stopped nil))
 
 (defun test-proxy-port (proxy)
   (usocket:get-local-port (test-proxy-listener proxy)))
@@ -277,9 +279,9 @@
           (bt:make-thread
            (lambda ()
              (loop
-               (let ((client (handler-case (usocket:socket-accept
-                                            listener :element-type '(unsigned-byte 8))
-                               (error () (return)))))
+               (let ((client (accept-unless-stopped listener
+                                                    (lambda () (test-proxy-stopped proxy)))))
+                 (unless client (return))
                  (bt:with-lock-held ((test-proxy-lock proxy))
                    (push client (test-proxy-sockets proxy))
                    (push (bt:make-thread
@@ -296,10 +298,13 @@
     proxy))
 
 (defun stop-test-proxy (proxy)
-  ;; Sockets are shut down to wake the threads using them and closed only
-  ;; after those threads end: see PROXY-TUNNEL.
-  (ignore-errors (usocket:socket-close (test-proxy-listener proxy)))
+  ;; The accept thread notices STOPPED and ends before the listener is
+  ;; closed, and sockets are shut down to wake the threads using them and
+  ;; closed only after those threads end: see ACCEPT-UNLESS-STOPPED and
+  ;; PROXY-TUNNEL.
+  (setf (test-proxy-stopped proxy) t)
   (mqtt5::join-quietly (test-proxy-thread proxy) 3)
+  (ignore-errors (usocket:socket-close (test-proxy-listener proxy)))
   (let ((sockets (bt:with-lock-held ((test-proxy-lock proxy)) (test-proxy-sockets proxy))))
     (dolist (s sockets)
       (ignore-errors (usocket:socket-shutdown s :io)))
