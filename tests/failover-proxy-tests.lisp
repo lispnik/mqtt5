@@ -422,11 +422,17 @@ payload received."
         (proxy-error (e) (is (search "no answer" (princ-to-string e)))))
       (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 4)))))
 
+(defun proxied-result (&rest client-args)
+  "PROXIED-ROUNDTRIP's payload, or a description of the error it signalled."
+  (handler-case (apply #'proxied-roundtrip client-args)
+    (error (e) (format nil "~a: ~a" (type-of e) e))))
+
 (test proxy-with-tls-and-websocket
   (with-ws-broker ()
     (with-test-proxy (proxy :http)
-      (is (equal "tunnelled" (proxied-roundtrip :url (format nil "ws://127.0.0.1:~d/mqtt" *port*)
-                                                :proxy (test-proxy-url proxy))))))
+      (let ((result (proxied-result :url (format nil "ws://127.0.0.1:~d/mqtt" *port*)
+                                    :proxy (test-proxy-url proxy))))
+        (is (equal "tunnelled" result) "ws through an http proxy: ~a" result))))
   (if (not (ensure-pki))
       (skip "openssl is not available")
       (dolist (kind '(:http :socks5h))
@@ -434,21 +440,21 @@ payload received."
           (dolist (backend '(:cl+ssl :pure-tls))
             (with-tls-broker (backend)
               (clear-tls-session-cache)
-              (is (equal "tunnelled"
-                         (proxied-roundtrip :host "localhost" :port *port*
+              (let ((result (proxied-result :host "localhost" :port *port*
                                             :tls (client-tls backend :cert nil)
-                                            :proxy (test-proxy-url proxy)))
-                  "TLS through ~a proxy, ~a" kind backend))
+                                            :proxy (test-proxy-url proxy))))
+                (is (equal "tunnelled" result)
+                    "TLS through ~a proxy, ~a: ~a" kind backend result)))
             ;; wss through the proxy.
             (with-broker (b :listeners (list (list :host "127.0.0.1" :port 0 :websocket t
                                                    :tls (server-tls backend))))
               (clear-tls-session-cache)
-              (is (equal "tunnelled"
-                         (proxied-roundtrip :url (format nil "wss://localhost:~d/mqtt"
+              (let ((result (proxied-result :url (format nil "wss://localhost:~d/mqtt"
                                                          (broker-listener-port b))
                                             :tls (client-tls backend :cert nil)
-                                            :proxy (test-proxy-url proxy)))
-                  "wss through ~a proxy, ~a" kind backend)))))))
+                                            :proxy (test-proxy-url proxy))))
+                (is (equal "tunnelled" result)
+                    "wss through ~a proxy, ~a: ~a" kind backend result))))))))
 
 (test failover-through-proxy
   ;; Each server can have its own proxy; the first one's proxy cannot reach it.
