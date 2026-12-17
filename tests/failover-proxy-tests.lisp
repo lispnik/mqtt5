@@ -155,6 +155,7 @@
   kind username password listener thread
   (lock (bt:make-lock "test proxy"))
   (sockets '())
+  (connection-threads '())
   ;; What clients asked for: (address-type host port), address type :http,
   ;; or SOCKS5's 1 (IPv4), 3 (domain name) or 4 (IPv6).
   (requests '()))
@@ -189,8 +190,13 @@
                                    (ignore-errors (usocket:socket-shutdown target :output)))
                                  :name "test proxy relay")))
         (relay ts cs)
-        (ignore-errors (usocket:socket-close client))
-        (ignore-errors (usocket:socket-close target))
+        ;; Wake the other relay with a shutdown. Sockets are closed only by
+        ;; STOP-TEST-PROXY, after every thread using them has ended: closing
+        ;; a socket another thread still reads frees its descriptor for
+        ;; reuse, and that thread then reads (and relays) bytes from
+        ;; whatever opens next, such as another connection.
+        (ignore-errors (usocket:socket-shutdown client :io))
+        (ignore-errors (usocket:socket-shutdown target :io))
         (mqtt5::join-quietly up 3)))))
 
 (defun serve-http-proxy (proxy client)
@@ -275,24 +281,33 @@
                                             listener :element-type '(unsigned-byte 8))
                                (error () (return)))))
                  (bt:with-lock-held ((test-proxy-lock proxy))
-                   (push client (test-proxy-sockets proxy)))
-                 (bt:make-thread
-                  (lambda ()
-                    (unwind-protect
-                         (ignore-errors
-                          (if (eq kind :http)
-                              (serve-http-proxy proxy client)
-                              (serve-socks5-proxy proxy client)))
-                      (ignore-errors (usocket:socket-close client))))
-                  :name "test proxy connection"))))
+                   (push client (test-proxy-sockets proxy))
+                   (push (bt:make-thread
+                          (lambda ()
+                            (unwind-protect
+                                 (ignore-errors
+                                  (if (eq kind :http)
+                                      (serve-http-proxy proxy client)
+                                      (serve-socks5-proxy proxy client)))
+                              (ignore-errors (usocket:socket-shutdown client :io))))
+                          :name "test proxy connection")
+                         (test-proxy-connection-threads proxy))))))
            :name "test proxy"))
     proxy))
 
 (defun stop-test-proxy (proxy)
+  ;; Sockets are shut down to wake the threads using them and closed only
+  ;; after those threads end: see PROXY-TUNNEL.
   (ignore-errors (usocket:socket-close (test-proxy-listener proxy)))
   (mqtt5::join-quietly (test-proxy-thread proxy) 3)
-  (dolist (s (bt:with-lock-held ((test-proxy-lock proxy)) (test-proxy-sockets proxy)))
-    (ignore-errors (usocket:socket-close s))))
+  (let ((sockets (bt:with-lock-held ((test-proxy-lock proxy)) (test-proxy-sockets proxy))))
+    (dolist (s sockets)
+      (ignore-errors (usocket:socket-shutdown s :io)))
+    (dolist (th (bt:with-lock-held ((test-proxy-lock proxy))
+                  (test-proxy-connection-threads proxy)))
+      (mqtt5::join-quietly th 3))
+    (dolist (s sockets)
+      (ignore-errors (usocket:socket-close s)))))
 
 (defmacro with-test-proxy ((var kind &rest args) &body body)
   `(let ((,var (start-test-proxy ,kind ,@args)))
