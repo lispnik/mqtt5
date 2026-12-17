@@ -207,20 +207,82 @@ presented none.")
                                 :tls-backend backend
                                 :peer (socket-peer-string sock)))))
 
+;;; Connecting. With a timeout, usocket 0.9.0's SOCKET-CONNECT on SBCL connects
+;;; without blocking and polls getpeername until the socket has a peer. On
+;;; Linux a refused connection leaves getpeername failing with ENOTCONN, which
+;;; it takes for "still connecting", so a connection to a server that is down
+;;; took the whole timeout instead of failing at once (30 s by default, per
+;;; server of a failover list). On SBCL we wait for the socket to become
+;;; writable ourselves and then ask it for its error (SO_ERROR).
+
+#+sbcl
+(defun socket-pending-errno (socket)
+  "The socket's pending error (SO_ERROR): 0 once connected, else the errno."
+  (sb-alien:with-alien ((err sb-alien:int 0)
+                        (len (sb-alien:unsigned 32) (sb-alien:alien-size sb-alien:int :bytes)))
+    (if (minusp (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "getsockopt"
+                                        (function sb-alien:int sb-alien:int sb-alien:int
+                                                  sb-alien:int (* sb-alien:int)
+                                                  (* (sb-alien:unsigned 32))))
+                 (sb-bsd-sockets:socket-file-descriptor socket)
+                 sb-bsd-sockets-internal::sol-socket sb-bsd-sockets-internal::so-error
+                 (sb-alien:addr err) (sb-alien:addr len)))
+        (sb-alien:get-errno)
+        err)))
+
+#+sbcl
+(defun connect-error (errno)
+  (error (or (usocket::map-errno-error errno) 'usocket:socket-error) :socket nil))
+
+(defun tcp-connect (host port timeout)
+  "A usocket stream socket connected to HOST:PORT, with TCP_NODELAY. Signals a
+USOCKET:SOCKET-ERROR if the connection fails, USOCKET:TIMEOUT-ERROR if it has
+not been made in TIMEOUT seconds (NIL: no limit)."
+  ;; :CONNECTION-TIMEOUT, not :TIMEOUT: usocket also makes :TIMEOUT the
+  ;; stream's read timeout, which would drop any connection idle for longer
+  ;; than the connect timeout even though keep alive is what bounds idleness.
+  #-sbcl
+  (usocket:socket-connect host port :element-type 'octet :connection-timeout timeout
+                                    :nodelay t)
+  #+sbcl
+  (let* ((remote (first (usocket:get-hosts-by-name (usocket:host-to-hostname host))))
+         (socket (make-instance (if (= 16 (length remote))
+                                    'sb-bsd-sockets:inet6-socket
+                                    'sb-bsd-sockets:inet-socket)
+                                :type :stream :protocol :tcp))
+         (ok nil))
+    (unwind-protect
+         (progn
+           (setf (sb-bsd-sockets:sockopt-tcp-nodelay socket) t
+                 (sb-bsd-sockets:non-blocking-mode socket) t)
+           (handler-case (sb-bsd-sockets:socket-connect socket remote port)
+             (sb-bsd-sockets:operation-in-progress ()
+               (unless (sb-sys:wait-until-fd-usable
+                        (sb-bsd-sockets:socket-file-descriptor socket) :output timeout)
+                 (error 'usocket:timeout-error :socket nil))
+               (let ((errno (socket-pending-errno socket)))
+                 (unless (zerop errno) (connect-error errno))))
+             (sb-bsd-sockets:socket-error (e)
+               (connect-error (sb-bsd-sockets::socket-error-errno e))))
+           (setf (sb-bsd-sockets:non-blocking-mode socket) nil)
+           (prog1 (usocket::make-stream-socket
+                   :socket socket
+                   :stream (sb-bsd-sockets:socket-make-stream
+                            socket :input t :output t :buffering :full
+                                   :element-type 'octet :serve-events nil))
+             (setf ok t)))
+      (unless ok (ignore-errors (sb-bsd-sockets:socket-close socket :abort t))))))
+
 (defun open-transport (host port &key tls (connect-timeout 30) websocket websocket-headers
                                      proxy)
   "Connect to HOST:PORT, with TLS if TLS is true (T, a TLS-OPTIONS, or a plist
 of MAKE-TLS-OPTIONS arguments). WEBSOCKET, a request path, carries MQTT over
 WebSocket (section 6), with WEBSOCKET-HEADERS added to the handshake. PROXY, a
 PROXY, tunnels the connection through it (proxy.lisp)."
-  ;; :CONNECTION-TIMEOUT, not :TIMEOUT: usocket also makes :TIMEOUT the
-  ;; stream's read timeout, which would drop any connection idle for longer
-  ;; than CONNECT-TIMEOUT even though keep alive is what bounds idleness.
   (let ((sock (if proxy
                   (funcall 'open-proxy-tunnel proxy host port connect-timeout)
-                  (usocket:socket-connect host port :element-type 'octet
-                                                    :connection-timeout connect-timeout
-                                                    :nodelay t)))
+                  (tcp-connect host port connect-timeout)))
         (ok nil))
     (unwind-protect
          (let ((transport

@@ -298,10 +298,7 @@ PROXY, a URL string, a plist of MAKE-PROXY arguments, or :ENVIRONMENT."
   "Connect to PROXY and have it open a tunnel to HOST:PORT. Returns the
 usocket socket, ready for TLS or MQTT. CONNECT-TIMEOUT bounds connecting to
 the proxy and, separately, its handshake."
-  (let ((sock (usocket:socket-connect (proxy-host proxy) (proxy-port proxy)
-                                      :element-type 'octet
-                                      :connection-timeout connect-timeout
-                                      :nodelay t))
+  (let ((sock (tcp-connect (proxy-host proxy) (proxy-port proxy) connect-timeout))
         (timed-out nil)
         (ok nil))
     (unwind-protect

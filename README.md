@@ -848,7 +848,7 @@ client.
 
 ## Tests
 
-`make test` runs 1418 checks:
+`make test` runs 1420 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.

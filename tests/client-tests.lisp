@@ -712,3 +712,13 @@
         (sleep 0.3)                     ; the re-sent SUBSCRIBE
         (broker-publish *broker* "s/2" "second")
         (is (wait-until (lambda () (equal '("first" "second") (h-payloads)))))))))
+
+(test connect-refused-fails-at-once
+  ;; A server that is down refuses the connection, and CONNECT reports it at
+  ;; once rather than after the connect timeout (usocket 0.9.0 on Linux
+  ;; waited out the whole timeout).
+  (let* ((port (free-port))
+         (c (make-client :host "127.0.0.1" :port port :connect-timeout 20))
+         (start (get-internal-real-time)))
+    (signals error (connect c))
+    (is (< (- (get-internal-real-time) start) (* 2 internal-time-units-per-second)))))
