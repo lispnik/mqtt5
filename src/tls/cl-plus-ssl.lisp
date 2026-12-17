@@ -60,8 +60,8 @@
               (list :private-key-password (tls-options-key-password options)))))))
 
 (defun context-for (backend options server)
-  "SSL_CTX objects are cached per TLS-OPTIONS object; certificates and CA files
-are loaded once."
+  "Client SSL_CTX objects are cached per TLS-OPTIONS object; certificates and CA
+files are loaded once. A listener's is in its options' server state."
   (bt:with-lock-held ((backend-lock backend))
     ;; EQUAL compares structure instances by identity, so this keys on the
     ;; options object itself.
@@ -97,11 +97,44 @@ are loaded once."
                    (list :alpn-protocols (tls-options-alpn-protocols options))))))
        mode))))
 
+(defstruct (server-context (:constructor make-server-context (ctx)))
+  "A listener's SSL_CTX. Freed when this object is garbage: SSL objects made
+from it hold their own reference (SSL_new), so connections already accepted
+outlive it."
+  ctx)
+
+(defun check-private-key (ctx options)
+  "Signal an error unless CTX has a certificate and a private key that
+matches it. SSL_CTX_use_certificate_chain_file and SSL_CTX_use_PrivateKey_file
+report failure only by their return value, which cl+ssl ignores."
+  (unless (eql 1 (cffi:foreign-funcall ("SSL_CTX_check_private_key" :library cl+ssl::libssl)
+                                       :pointer ctx :int))
+    (let ((queue (ignore-errors (cl+ssl::read-ssl-error-queue))))
+      (error 'mqtt5:mqtt-error
+             :message (format nil "TLS certificate ~a and key ~a are unusable or do not match~
+                                   ~@[: ~a~]"
+                              (tls-options-certificate options) (tls-options-key options)
+                              (and queue (ignore-errors
+                                          (cl+ssl::format-ssl-error-queue nil queue))))))))
+
+(defmethod mqtt5::tls-backend-prepare-server ((backend cl+ssl-backend) options)
+  (unless (and (tls-options-certificate options) (tls-options-key options))
+    (error 'mqtt5:mqtt-error :message "a TLS listener needs :certificate and :key"))
+  (let ((ctx (build-context options t))
+        (ok nil))
+    (unwind-protect
+         (progn (check-private-key ctx options)
+                (setf ok t))
+      (unless ok (cl+ssl:ssl-ctx-free ctx)))
+    (let ((state (make-server-context ctx)))
+      #+sbcl (sb-ext:finalize state (lambda () (cl+ssl:ssl-ctx-free ctx)) :dont-save t)
+      state)))
+
 (defmethod mqtt5::tls-backend-server-stream ((backend cl+ssl-backend) socket options)
-  (multiple-value-bind (target mode) (socket-target socket)
-    (let ((ctx (context-for backend options t)))
+  (let ((state (mqtt5::server-tls-state options)))
+    (multiple-value-bind (target mode) (socket-target socket)
       (values
-       (cl+ssl:with-global-context (ctx)
+       (cl+ssl:with-global-context ((server-context-ctx state))
          (cl+ssl:make-ssl-server-stream target))
        mode))))
 

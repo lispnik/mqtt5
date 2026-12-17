@@ -114,14 +114,22 @@ or NIL."
   ;; one connection at once.
   (if (not (ensure-pki))
       (skip "openssl is not available")
-      (dolist (server '(:cl+ssl :pure-tls))
+      (with-collected-log ()
+       (dolist (server '(:cl+ssl :pure-tls))
         (with-tls-broker (server :verify :required)
           (dolist (client '(:cl+ssl :pure-tls))
-            (let ((ok 0))
+            (let ((ok 0) (problems '()))
               (dotimes (i 15)
-                (when (equal "secure" (ignore-errors (tls-roundtrip client :cert t)))
-                  (incf ok)))
-              (is (= 15 ok) "~a client -> ~a broker: ~d/15 round trips" client server ok))
+                (collected-log t)
+                (let ((result (handler-case (tls-roundtrip client :cert t)
+                                (error (e) (format nil "~a: ~a" (type-of e) e)))))
+                  (if (equal "secure" result)
+                      (incf ok)
+                      (push (format nil "round trip ~d: ~a~{~%    ~a~}" i result
+                                    (progn (sleep 0.5) (collected-log)))
+                            problems))))
+              (is (= 15 ok) "~a client -> ~a broker: ~d/15 round trips~{~%  ~a~}"
+                  client server ok (reverse problems)))
             (clear-tls-session-cache)
             (let ((c (make-client :host "localhost" :port *port* :operation-timeout 10
                                   :tls (client-tls client)
@@ -143,7 +151,7 @@ or NIL."
                        (mapc #'bt:join-thread threads)
                        (is (= 200 received) "~a client <-> ~a broker concurrent: ~d/200"
                            client server received)))
-                (disconnect c))))))))
+                (disconnect c)))))))))
 
 (defun openssl-fingerprint (file)
   "FILE's SHA-256 certificate fingerprint as octets, computed by openssl."
@@ -215,3 +223,143 @@ or NIL."
                  (ignore-errors (disconnect c)))
             (usocket:socket-close listener)
             (bt:destroy-thread server))))))
+
+;;; Reloading a listener's certificate, and listeners added at run time
+
+(defun tls-connect (backend ca &key (client-id (format nil "reload-~(~a~)" backend)))
+  "A connected client trusting the CA in file CA, after a full handshake."
+  (clear-tls-session-cache)
+  (let ((c (make-client :host "localhost" :port *port* :connect-timeout 10
+                        :client-id client-id
+                        :tls (make-tls-options :backend backend :ca-file (pki-file ca)))))
+    (connect c)
+    c))
+
+(defun server-common-names (client)
+  "The common names of the certificate CLIENT's server presented."
+  (let ((cert (transport-peer-certificate (client-transport client))))
+    (and cert (peer-certificate-common-names cert))))
+
+(defun echo-works-p (client topic)
+  (subscribe client topic :qos 1)
+  (publish client topic "still here" :qos 1)
+  (let ((m (receive-message client :timeout 5)))
+    (and m (equal "still here" (message-payload-string m)))))
+
+(test tls-reload-certificate
+  ;; A new certificate (from another CA) is used for new handshakes; a
+  ;; connection made before the reload continues untouched.
+  (if (not (ensure-pki))
+      (skip "openssl is not available")
+      (dolist (server '(:cl+ssl :pure-tls))
+        (with-tls-broker (server)
+          (let ((old (tls-connect :pure-tls "ca.crt" :client-id "before-reload")))
+            (unwind-protect
+                 (progn
+                   (is (equal '("localhost") (server-common-names old)))
+                   (let ((new (reload-listener-tls
+                               b *port* (list :backend server
+                                              :certificate (pki-file "server2.crt")
+                                              :key (pki-file "server2.key")))))
+                     (is (eq new (listener-tls (find-broker-listener b *port*))))
+                     (is (equal (pki-file "server2.crt") (tls-options-certificate new))))
+                   (dolist (client '(:cl+ssl :pure-tls))
+                     (signals error (disconnect (tls-connect client "ca.crt"))
+                       "~a broker, ~a client: old CA still trusted" server client)
+                     (let ((c (tls-connect client "ca2.crt")))
+                       (unwind-protect
+                            (progn
+                              (is (equal '("localhost-2") (server-common-names c))
+                                  "~a broker, ~a client" server client)
+                              (is (echo-works-p c "reload/new")))
+                         (disconnect c))))
+                   (is (connectedp old))
+                   (is (echo-works-p old "reload/old")
+                       "~a broker: connection from before the reload" server))
+              (disconnect old)))))))
+
+(test tls-reload-rejects-bad-certificate
+  (if (not (ensure-pki))
+      (skip "openssl is not available")
+      (dolist (server '(:cl+ssl :pure-tls))
+        (with-tls-broker (server)
+          (let ((before (listener-tls (find-broker-listener b *port*))))
+            (flet ((bad (&rest args)
+                     (signals error (reload-listener-tls b *port* (list* :backend server args))
+                       "~a: ~s accepted" server args)
+                     (is (eq before (listener-tls (find-broker-listener b *port*))))))
+              ;; Key of another certificate.
+              (bad :certificate (pki-file "server.crt") :key (pki-file "server2.key"))
+              ;; Not a certificate at all.
+              (bad :certificate (pki-file "server.ext") :key (pki-file "server.key"))
+              ;; Missing files.
+              (bad :certificate (pki-file "missing.crt") :key (pki-file "server.key"))
+              (bad :certificate (pki-file "server.crt") :key (pki-file "missing.key"))
+              (bad :certificate (pki-file "server.crt") :key (pki-file "server.key")
+                   :ca-file (pki-file "missing-ca.crt"))
+              (bad))
+            ;; A listener with unusable TLS files is not added either.
+            (signals error (add-broker-listener
+                            b :host "127.0.0.1" :port 0
+                              :tls (list :backend server :certificate (pki-file "server.crt")
+                                         :key (pki-file "server2.key"))))
+            (is (= 1 (length (broker-listeners b))))
+            (dolist (client '(:cl+ssl :pure-tls))
+              (let ((c (tls-connect client "ca.crt")))
+                (unwind-protect
+                     (is (equal '("localhost") (server-common-names c))
+                         "~a broker, ~a client after rejected reloads" server client)
+                  (disconnect c)))))))))
+
+(test tls-reload-in-place
+  ;; A certificate renewed in place: RELOAD-LISTENER-TLS without new settings
+  ;; reads the same files again.
+  (if (not (ensure-pki))
+      (skip "openssl is not available")
+      (let* ((dir (uiop:ensure-directory-pathname
+                   (format nil "~arenew-~d/" (namestring *pki-dir*) (random 1000000))))
+             (crt (merge-pathnames "live.crt" dir))
+             (key (merge-pathnames "live.key" dir)))
+        (ensure-directories-exist dir)
+        (flet ((install (name)
+                 (uiop:copy-file (pki-file (format nil "~a.crt" name)) crt)
+                 (uiop:copy-file (pki-file (format nil "~a.key" name)) key)))
+          (unwind-protect
+               (dolist (server '(:cl+ssl :pure-tls))
+                 (install "server")
+                 (with-broker (b :listeners (list (list :host "127.0.0.1" :port 0
+                                                        :tls (list :backend server
+                                                                   :certificate crt
+                                                                   :key key))))
+                   (let ((*port* (broker-listener-port b)))
+                     (let ((c (tls-connect :pure-tls "ca.crt")))
+                       (is (equal '("localhost") (server-common-names c)))
+                       (disconnect c))
+                     (install "server2")
+                     ;; The files are read when the settings are loaded, not
+                     ;; at each handshake.
+                     (let ((c (tls-connect :pure-tls "ca.crt")))
+                       (is (equal '("localhost") (server-common-names c)))
+                       (disconnect c))
+                     (reload-listener-tls b *port*)
+                     (let ((c (tls-connect :cl+ssl "ca2.crt")))
+                       (is (equal '("localhost-2") (server-common-names c))
+                           "~a broker after reload in place" server)
+                       (disconnect c)))))
+            (uiop:delete-directory-tree dir :validate t :if-does-not-exist :ignore))))))
+
+(test tls-listener-added-at-run-time
+  (if (not (ensure-pki))
+      (skip "openssl is not available")
+      (with-test-broker ()
+        (let ((l (add-broker-listener *broker* :host "127.0.0.1" :port 0
+                                               :tls (server-tls :cl+ssl))))
+          (is (equal (list (broker-listener-port *broker*) (listener-port l))
+                     (mapcar #'listener-port (broker-listeners *broker*))))
+          (let ((*port* (listener-port l)))
+            (let ((c (tls-connect :pure-tls "ca.crt")))
+              (unwind-protect (is (echo-works-p c "added/tls"))
+                (disconnect c))))
+          ;; A plain listener has no TLS settings to reload.
+          (signals mqtt-error (reload-listener-tls *broker* *port*))
+          (remove-broker-listener *broker* l)))))

@@ -39,6 +39,12 @@
    (websocket :initarg :websocket :initform nil :reader client-websocket)
    (websocket-headers :initarg :websocket-headers :initform nil
                       :reader client-websocket-headers)
+   (proxy :initarg :proxy :initform nil :reader client-proxy)
+   ;; The servers to try, as SERVER-SPECs, and the index of the one in use.
+   ;; HOST, PORT, TLS, WEBSOCKET and PROXY above are that server's settings,
+   ;; except that following a Server Reference (4.11) changes HOST and PORT.
+   (servers :initarg :servers :initform nil :reader client-servers)
+   (server-index :initform 0 :accessor client-server-index)
    (client-id :initarg :client-id :initform "" :accessor client-client-id)
    (clean-start :initarg :clean-start :initform t :reader client-clean-start)
    (keep-alive :initarg :keep-alive :initform 60 :reader client-keep-alive)
@@ -144,7 +150,7 @@
                                         auto-reconnect reconnect-delay max-reconnect-delay
                                         resubscribe connect-timeout operation-timeout
                                         max-queued-messages write-timeout websocket
-                                        websocket-headers url session-store)
+                                        websocket-headers url session-store servers proxy)
   "Create an MQTT v5 client. Nothing happens on the network until CONNECT.
 
 HOST, PORT        Broker address. PORT defaults to 1883, or 8883 with TLS; with
@@ -159,6 +165,20 @@ URL               mqtt://, mqtts://, ws:// or wss://, with an optional
                   TLS, WEBSOCKET, USERNAME and PASSWORD unless they are given
                   explicitly. For wss://, TLS defaults to T (verify the server
                   against the system store); pass :TLS to configure it.
+SERVERS           Instead of HOST, PORT or URL, a list of servers to try in
+                  turn (see CONNECT). Each is a URL string as for URL, a list
+                  (host [port]), or a plist (:host :port :tls :websocket :proxy
+                  :username :password). TLS, WEBSOCKET and PROXY are the
+                  defaults for entries that do not set them; a URL sets TLS
+                  and WEBSOCKET itself, using TLS's options for mqtts:// and
+                  wss://. A user name and password in an entry replace
+                  USERNAME and PASSWORD when connecting to that server.
+PROXY             Connect through a proxy: a URL http://[user:password@]host[:port]
+                  (HTTP CONNECT), socks5://... (SOCKS5, host names resolved
+                  locally) or socks5h://... (resolved by the proxy); a plist
+                  of MAKE-PROXY arguments; or :ENVIRONMENT to use the
+                  ALL_PROXY and NO_PROXY environment variables. TLS and
+                  WebSocket run through the tunnel.
 CLIENT-ID         String; empty asks the server to assign one.
 CLEAN-START       Discard any existing session at the server (default T).
 KEEP-ALIVE        Seconds; 0 disables keep alive.
@@ -204,7 +224,7 @@ SESSION-STORE     A store (MAKE-FILE-STORE, MAKE-MEMORY-STORE) in which to keep
                   1/2 publishes and recognises QoS 2 duplicates (4.1). Use it
                   with CLEAN-START NIL and a SESSION-EXPIRY-INTERVAL. CONNECT
                   opens the store and DISCONNECT closes it."
-  (declare (ignore host port tls client-id clean-start keep-alive session-expiry-interval
+  (declare (ignore tls client-id clean-start keep-alive session-expiry-interval
                    username password will user-properties receive-maximum
                    maximum-packet-size topic-alias-maximum auto-topic-alias
                    request-response-information request-problem-information
@@ -213,6 +233,9 @@ SESSION-STORE     A store (MAKE-FILE-STORE, MAKE-MEMORY-STORE) in which to keep
                    max-reconnect-delay resubscribe connect-timeout operation-timeout
                    max-queued-messages write-timeout websocket session-store))
   (loop for (name . value) in websocket-headers do (check-header name value))
+  (when (and servers (or host port url))
+    (error 'mqtt-error :message "give either :SERVERS or :HOST, :PORT and :URL, not both"))
+  (check-proxy-spec proxy)
   ;; Explicit arguments come first, so they win over what the URL says.
   (apply #'make-instance 'client
          (append (loop for (k v) on initargs by #'cddr unless (eq k :url) append (list k v))
@@ -283,6 +306,68 @@ user:password@ and :port. IPv6 addresses go in brackets."
           (when colon
             (setf args (list* :password (percent-decode (subseq userinfo (1+ colon))) args)))))
       args)))
+
+(defstruct (server-spec (:constructor make-server-spec
+                            (host port tls websocket proxy username password)))
+  "One entry of a client's server list."
+  host port tls websocket proxy username password)
+
+(defun normalize-server (entry tls websocket proxy)
+  "A SERVER-SPEC for an entry of MAKE-CLIENT's :SERVERS, with TLS, WEBSOCKET
+and PROXY as defaults."
+  (flet ((spec (host port tls websocket proxy username password)
+           (unless (and (stringp host) (plusp (length host)))
+             (error 'mqtt-error :message (format nil "bad server ~s: no host" entry)))
+           (unless (typep port '(or null (integer 1 65535)))
+             (error 'mqtt-error :message (format nil "bad server ~s: bad port" entry)))
+           (check-proxy-spec proxy)
+           (make-server-spec host port tls websocket proxy username password)))
+    (cond ((stringp entry)
+           (let ((args (parse-mqtt-url entry)))
+             (spec (getf args :host) (getf args :port)
+                   (and (getf args :tls) (or tls t))
+                   (getf args :websocket)
+                   proxy (getf args :username) (getf args :password))))
+          ((and (consp entry) (keywordp (first entry)))
+           (destructuring-bind (&key host port (tls tls) (websocket websocket) (proxy proxy)
+                                  username password)
+               entry
+             (spec host port tls websocket proxy username password)))
+          ((and (consp entry) (<= 1 (length entry) 2))
+           (spec (first entry) (second entry) tls websocket proxy nil nil))
+          (t (error 'mqtt-error :message (format nil "bad server ~s" entry))))))
+
+(defmethod initialize-instance :after ((client client) &key)
+  (with-slots (host port tls websocket proxy servers) client
+    (setf servers (if servers
+                      (mapcar (lambda (entry) (normalize-server entry tls websocket proxy))
+                              servers)
+                      (list (make-server-spec host port tls websocket proxy nil nil)))))
+  (use-server client 0))
+
+(defun use-server (client index)
+  "Point CLIENT at its INDEXth server."
+  (let ((spec (nth index (client-servers client))))
+    (setf (client-server-index client) index)
+    (with-slots (host port tls websocket proxy) client
+      (setf host (server-spec-host spec)
+            port (server-spec-port spec)
+            tls (server-spec-tls spec)
+            websocket (server-spec-websocket spec)
+            proxy (server-spec-proxy spec)))))
+
+(defun next-server (client)
+  "Point CLIENT at the server after the current one in its list."
+  (use-server client (mod (1+ (client-server-index client))
+                          (length (client-servers client)))))
+
+(defun client-current-server (client)
+  "The host and port of the server CLIENT is connected to, or, when it is not
+connected, the one it tried last or will try next; and, as a third value, the
+index in :SERVERS of the entry it came from (after following a Server
+Reference, the host and port are the referenced server's)."
+  (values (client-host client) (client-effective-port client)
+          (client-server-index client)))
 
 (defun client-effective-port (client)
   (or (client-port client)
@@ -436,6 +521,12 @@ the lock held."
 
 (defun build-connect-packet (client &key clean-start)
   (let* ((will (client-will client))
+         ;; A server list entry's own credentials win.
+         (spec (nth (client-server-index client) (client-servers client)))
+         (username (or (server-spec-username spec) (client-username client)))
+         (password (if (server-spec-username spec)
+                       (server-spec-password spec)
+                       (client-password client)))
          (props (append
                  (let ((sei (client-session-expiry-interval client)))
                    (when (and sei (plusp sei)) (list :session-expiry-interval sei)))
@@ -460,9 +551,8 @@ the lock held."
                    :keep-alive (client-keep-alive client)
                    :client-id (or (client-client-id client) "")
                    :properties props
-                   :username (client-username client)
-                   :password (and (client-password client)
-                                  (payload-octets (client-password client)))
+                   :username username
+                   :password (and password (payload-octets password))
                    :will-topic (getf will :topic)
                    :will-payload (and will (payload-octets (getf will :payload)))
                    :will-qos (getf will :qos 0)
@@ -516,7 +606,9 @@ the lock held."
                                                  :connect-timeout (client-connect-timeout client)
                                                  :websocket (client-websocket-path client)
                                                  :websocket-headers
-                                                 (client-websocket-headers client))
+                                                 (client-websocket-headers client)
+                                                 :proxy (ensure-proxy (client-proxy client)
+                                                                      (client-host client)))
                                  (client-write-timeout client)))
          (clean-start (if reconnect nil (client-clean-start client)))
          (connack nil)
@@ -658,14 +750,15 @@ default port."
                             (if (client-tls client) 443 80)
                             (if (client-tls client) 8883 1883))))))
 
-(defun redirect-server (client condition tried)
+(defun redirect-server (client condition tried redirects)
   "The (host . port) CONDITION's Server Reference names, if CLIENT should
-follow it: never back to a server in TRIED, so servers referring to each other
-cannot keep it going round, and at most +MAX-SERVER-REDIRECTS+ hops."
+follow it: never to a server in TRIED (those already tried), so servers
+referring to each other cannot keep it going round, and not once REDIRECTS
+reaches +MAX-SERVER-REDIRECTS+."
   (let* ((reference (condition-server-reference condition))
          (server (and reference (ignore-errors (reference-server client reference)))))
     (and server
-         (<= (length tried) +max-server-redirects+)
+         (< redirects +max-server-redirects+)
          (not (member server tried :test #'equal))
          server)))
 
@@ -674,25 +767,65 @@ cannot keep it going round, and at most +MAX-SERVER-REDIRECTS+ hops."
   (setf (slot-value client 'host) (car server)
         (slot-value client 'port) (cdr server)))
 
+(defparameter +final-refusals+
+  '(#x84 #x85 #x86 #x87 #x8A #x8C #x90 #x95 #x99 #x9A #x9B)
+  "CONNACK reason codes that reconnecting cannot change: they concern the
+client's own protocol version, identifier, credentials, authentication method
+or will. Auto-reconnect gives up on them, and CONNECT does not try the next
+server after one.")
+
+(defun final-refusal-p (condition)
+  (and (typep condition 'connection-refused)
+       (member (condition-reason-code condition) +final-refusals+)))
+
+(defun connect-round (client tried &key reconnect (escape (constantly nil)))
+  "Try CLIENT's current server, then each other server in its list in turn,
+until one accepts. Each server tried is pushed onto the cons TRIED's car. A
+failure moves on to the next server, except a refusal that retrying cannot
+change (+FINAL-REFUSALS+), one for which ESCAPE returns true, or the round's
+last failure, which are signalled."
+  (let ((n (length (client-servers client))))
+    (dotimes (attempt n)
+      (when (plusp attempt)
+        (next-server client)
+        (when (and reconnect (client-stopping client))
+          (return-from connect-round nil)))
+      (pushnew (client-server client) (car tried) :test #'equal)
+      (block attempt
+        (handler-bind ((error (lambda (e)
+                                (unless (or (= attempt (1- n)) (final-refusal-p e)
+                                            (funcall escape e))
+                                  (log-event :warn "client ~a: ~a:~d failed (~a); trying ~
+                                                    the next server"
+                                             (client-client-id client) (client-host client)
+                                             (client-effective-port client) e)
+                                  (return-from attempt)))))
+          (return-from connect-round (%connect client :reconnect reconnect)))))))
+
 (defun connect (client)
-  "Connect CLIENT to its broker. Returns the client and whether the server
-resumed an existing session. Signals CONNECTION-REFUSED if the server rejects
-the connection, with the restart RETRY-CONNECT, and USE-SERVER-REFERENCE when
+  "Connect CLIENT to its broker, or to the first of its servers that accepts
+(trying them in the order given). Returns the client and whether the server
+resumed an existing session. Signals the last server's error if none
+accepts, or at once a refusal that retrying cannot change (such as 0x86 Bad
+User Name or Password), with the restart RETRY-CONNECT (try the servers
+again, starting with the one that failed last), and USE-SERVER-REFERENCE when
 the refusal names another server."
   (when (connectedp client)
     (error 'mqtt-error :message "client is already connected"))
   (setf (client-stopping client) nil)
   (with-client-lock (client)
     (open-session-store client))
-  (let ((tried (list (client-server client))))
+  (use-server client 0)
+  (let ((tried (list '())) (redirects 0))
     (flet ((redirect-allowed-p (condition)
-             (redirect-server client condition tried)))
+             (redirect-server client condition (car tried) redirects)))
       (loop
-        (restart-case (return-from connect (%connect client))
+        (restart-case (return-from connect (connect-round client tried))
           (retry-connect ()
             :report (lambda (s)
-                      (format s "Connect to ~a:~d again." (client-host client)
-                              (client-effective-port client))))
+                      (format s "Connect to ~a:~d again~:[~;, then the other servers~]."
+                              (client-host client) (client-effective-port client)
+                              (rest (client-servers client)))))
           (use-server-reference (reference)
             :test redirect-allowed-p
             :report (lambda (s) (format s "Connect to the server the broker referred us to."))
@@ -701,7 +834,7 @@ the refusal names another server."
                            (finish-output *query-io*)
                            (list (read-line *query-io*)))
             (let ((server (reference-server client reference)))
-              (push server tried)
+              (incf redirects)
               (move-client client server))))))))
 
 (defun parse-server-reference (reference)
@@ -788,23 +921,19 @@ next connection. Client lock held."
       (log-event :info "client ~a disconnected: ~a" (client-client-id client) reason)
       (run-on-disconnect client reason))))
 
-(defparameter +final-refusals+
-  '(#x84 #x85 #x86 #x87 #x8A #x8C #x90 #x95 #x99 #x9A #x9B)
-  "CONNACK reason codes that reconnecting cannot change: they concern the
-client's own protocol version, identifier, credentials, authentication method
-or will. Auto-reconnect gives up on them.")
-
 (defun reconnect-loop (client &key redirect)
   "Reconnect after an unexpected disconnect, backing off exponentially with
-jitter. REDIRECT is the condition that ended the connection; if it carries a
-Server Reference, try that server first."
+jitter between rounds. A round tries the current server, then the others in
+the client's list in turn. REDIRECT is the condition that ended the
+connection; if it carries a Server Reference, try that server first."
   (let ((delay (client-reconnect-delay client))
-        (tried (list (client-server client))))
+        (tried (list (list (client-server client))))
+        (redirects 0))
     (loop
-      (let ((server (and redirect (redirect-server client redirect tried))))
+      (let ((server (and redirect (redirect-server client redirect (car tried) redirects))))
         (if server
             ;; Follow a Server Reference at once, without backing off.
-            (progn (push server tried)
+            (progn (incf redirects)
                    (move-client client server)
                    (log-event :info "client ~a: following server reference to ~a:~d"
                               (client-client-id client) (car server) (cdr server)))
@@ -812,6 +941,7 @@ Server Reference, try that server first."
             ;; clients dropped together do not reconnect together.
             (with-client-lock (client)
               (let ((deadline (+ (now) (* delay (+ 0.5 (random 0.5))))))
+                (setf delay (min (client-max-reconnect-delay client) (* 2 delay)))
                 (loop until (or (client-stopping client) (>= (now) deadline))
                       do (bt:condition-wait (client-cv client) (client-lock client)
                                             :timeout (max 0.01 (- deadline (now)))))))))
@@ -820,17 +950,22 @@ Server Reference, try that server first."
         (when (or (client-stopping client) (connectedp client))
           (return)))
       (handler-case
-          (progn (%connect client :reconnect t)
-                 (return))
+          (when (connect-round client tried
+                               :reconnect t
+                               ;; Leave the round to follow a Server Reference.
+                               :escape (lambda (e)
+                                         (redirect-server client e (car tried) redirects)))
+            (return))
         (error (e)
           (log-event :warn "client ~a reconnect failed: ~a" (client-client-id client) e)
-          (cond ((redirect-server client e tried)
+          (cond ((redirect-server client e (car tried) redirects)
                  (setf redirect e))
-                ((and (typep e 'connection-refused)
-                      (member (condition-reason-code e) +final-refusals+))
+                ((final-refusal-p e)
                  (give-up-reconnecting client e)
-                 (return)))))
-      (setf delay (min (client-max-reconnect-delay client) (* 2 delay))))))
+                 (return))
+                ;; The next round starts again where this one did.
+                ((rest (client-servers client))
+                 (next-server client))))))))
 
 (defun give-up-reconnecting (client condition)
   "Stop reconnecting: fail everything waiting for the connection with

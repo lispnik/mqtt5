@@ -36,6 +36,7 @@
    #:connection-refused
    #:connection-lost
    #:websocket-handshake-failed
+   #:proxy-error
    #:disconnected-by-server
    #:not-connected
    #:mqtt-timeout
@@ -109,6 +110,8 @@
    #:client-session-present
    #:client-connack-properties
    #:client-server-property
+   #:client-current-server
+   #:make-proxy
    ;; Broker
    #:broker
    #:make-broker
@@ -116,6 +119,15 @@
    #:stop-broker
    #:with-broker
    #:broker-listener-port
+   #:broker-listeners
+   #:find-broker-listener
+   #:add-broker-listener
+   #:remove-broker-listener
+   #:reload-listener-tls
+   #:listener
+   #:listener-port
+   #:listener-host
+   #:listener-tls
    #:broker-retained-count
    #:broker-session-count
    #:broker-publish
@@ -124,10 +136,23 @@
    #:broker-clients
    #:broker-session-ids
    #:broker-disconnect-client
+   #:broker-redirect-clients
+   #:broker-redirect
+   #:broker-redirect-permanent
    #:broker-delete-session
    #:broker-retained-messages
    #:broker-clear-retained
    #:broker-stats
+   ;; Bridges
+   #:bridge
+   #:make-bridge
+   #:bridge-name
+   #:bridge-state
+   #:bridge-status
+   #:broker-bridges
+   #:broker-bridge
+   #:broker-add-bridge
+   #:broker-remove-bridge
    ;; Persistence
    #:make-file-store
    #:make-memory-store
@@ -149,6 +174,7 @@
    #:connection-peer-port
    #:connection-peer-certificate
    #:connection-connected-at
+   #:connection-connect-properties
    #:connection-websocket-target
    #:connection-websocket-headers
    #:connection-websocket-header

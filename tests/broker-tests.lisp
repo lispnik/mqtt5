@@ -308,6 +308,133 @@
       (let ((p (raw-read s)))
         (is (= #x94 (packet-reason-code p)) "alias above maximum")))))
 
+;;; Outbound topic aliases (3.3.2.3.4)
+
+(defun raw-subscribe (s filter &key (qos 0))
+  (raw-send s (make-instance 'subscribe-packet
+                             :id 1 :subscriptions (list (make-subscription filter :qos qos))))
+  (raw-read s))
+
+(defun read-publishes (s n)
+  "Read N PUBLISH packets, as a list of (topic alias) in arrival order."
+  (loop repeat n
+        for p = (raw-read s)
+        collect (if (typep p 'publish-packet)
+                    (list (packet-topic p) (getf (packet-properties p) :topic-alias))
+                    p)))
+
+(test outbound-topic-aliases-lru
+  ;; The second PUBLISH on a topic carries only the alias and an empty topic
+  ;; name; with every alias in use the least recently used one is reassigned;
+  ;; aliases never exceed the client's maximum (MQTT-3.3.2-11); short topics
+  ;; are sent in full.
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-connect s :client-id "raw" :properties '(:topic-alias-maximum 2))
+      (is (typep (raw-subscribe s "#") 'suback-packet))
+      (dolist (topic '("oa/aaaa" "oa/aaaa" "oa/bbbb" "oa/aaaa" "oa/cccc" "oa/bbbb"
+                       "oa/cccc" "x/y" "x/y"))
+        (broker-publish *broker* topic "m"))
+      (is (equal '(("oa/aaaa" 1) ("" 1) ("oa/bbbb" 2) ("" 1)
+                   ("oa/cccc" 2)      ; replaces oa/bbbb, the least recently used
+                   ("oa/bbbb" 1)      ; replaces oa/aaaa
+                   ("" 2)
+                   ("x/y" nil) ("x/y" nil))
+                 (read-publishes s 9))))))
+
+(test outbound-topic-aliases-not-advertised
+  ;; No Topic Alias Maximum, or 0, means no aliases (MQTT-3.1.2-27).
+  (with-test-broker ()
+    (dolist (props '(() (:topic-alias-maximum 0)))
+      (with-raw-connection (s)
+        (raw-connect s :client-id "raw" :properties props)
+        (raw-subscribe s "#")
+        (dotimes (i 2) (broker-publish *broker* "no/alias/topic" "m"))
+        (is (equal '(("no/alias/topic" nil) ("no/alias/topic" nil))
+                   (read-publishes s 2))))))
+  ;; Nor when the broker is told not to use them.
+  (with-test-broker (:outbound-topic-aliases nil)
+    (with-raw-connection (s)
+      (raw-connect s :client-id "raw" :properties '(:topic-alias-maximum 5))
+      (raw-subscribe s "#")
+      (dotimes (i 2) (broker-publish *broker* "no/alias/topic" "m"))
+      (is (equal '(("no/alias/topic" nil) ("no/alias/topic" nil))
+                 (read-publishes s 2))))))
+
+(test outbound-topic-aliases-reset-on-reconnect
+  ;; Aliases belong to a network connection (MQTT-3.3.2-7): the QoS 1
+  ;; messages resent to a resumed session start with the full topic.
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-connect s :client-id "resume" :clean-start t
+                     :properties '(:topic-alias-maximum 4 :session-expiry-interval 60))
+      (raw-subscribe s "#" :qos 1)
+      (dotimes (i 2) (broker-publish *broker* "resend/topic" "m" :qos 1))
+      ;; Not acknowledged.
+      (is (equal '(("resend/topic" 1) ("" 1)) (read-publishes s 2))))
+    (with-raw-connection (s)
+      (let ((ack (raw-connect s :client-id "resume" :clean-start nil
+                                :properties '(:topic-alias-maximum 4
+                                              :session-expiry-interval 60))))
+        (is (packet-session-present ack)))
+      (let ((resent (loop repeat 2 collect (raw-read s))))
+        (is (every (lambda (p) (and (typep p 'publish-packet) (packet-dup p))) resent))
+        (is (equal '(("resend/topic" 1) ("" 1))
+                   (mapcar (lambda (p) (list (packet-topic p)
+                                             (getf (packet-properties p) :topic-alias)))
+                           resent)))
+        (dolist (p resent)
+          (raw-send s (make-instance 'puback-packet :id (packet-id p))))))
+    ;; A client that no longer accepts aliases gets none on resend.
+    (broker-publish *broker* "resend/topic" "m" :qos 1)
+    (with-raw-connection (s)
+      (raw-connect s :client-id "resume" :clean-start nil
+                     :properties '(:session-expiry-interval 60))
+      (let ((p (raw-read s)))
+        (is (typep p 'publish-packet))
+        (is (equal "resend/topic" (packet-topic p)))
+        (is (null (getf (packet-properties p) :topic-alias)))))))
+
+(test outbound-topic-alias-respects-maximum-packet-size
+  ;; Assigning an alias adds 3 octets. A packet that only fits without them
+  ;; is sent in full, without an alias (3.1.2.11.4); a smaller one later on
+  ;; the same topic gets one.
+  (let* ((topic "size/topic/name")
+         (full (length (encode-packet (make-instance 'publish-packet :topic topic
+                                                                     :payload "0123456789")))))
+    (with-test-broker ()
+      (with-raw-connection (s)
+        (raw-connect s :client-id "raw"
+                       :properties (list :topic-alias-maximum 4 :maximum-packet-size full))
+        (raw-subscribe s "#")
+        (broker-publish *broker* topic "0123456789")
+        (broker-publish *broker* topic "0123456789")
+        (broker-publish *broker* topic "0123")
+        (broker-publish *broker* topic "0123456789")
+        (broker-publish *broker* topic "0123456789x") ; too large even with an alias
+        (broker-publish *broker* topic "end")
+        (is (equal `((,topic nil) (,topic nil) (,topic 1) ("" 1) ("" 1))
+                   (read-publishes s 5)))))))
+
+(test outbound-topic-aliases-end-to-end
+  ;; Our client resolves the aliases the broker sends, including when the
+  ;; table is too small for the topics in use and aliases are reassigned.
+  (with-test-broker ()
+    (dolist (max '(16 2))
+      (with-test-client (sub :client-id "sub" :topic-alias-maximum max)
+        (subscribe sub "e2e/#" :qos 1)
+        (with-test-client (pub :client-id "pub")
+          (let ((sent (loop for i below 60
+                            collect (format nil "e2e/topic/number/~d" (mod (* i 7) 5)))))
+            (loop for topic in sent for i from 0
+                  do (publish pub topic topic :qos (mod i 2)))
+            (let ((ms (receive-all sub)))
+              (is (= 60 (length ms)))
+              (is (every (lambda (m) (equal (message-topic m) (message-payload-string m)))
+                         ms))
+              (is (equal sent (mapcar #'message-topic ms)))
+              (is (notany (lambda (m) (message-property m :topic-alias)) ms)))))))))
+
 (test server-receive-maximum-is-honoured
   (with-test-broker (:receive-maximum 2)
     (with-test-client (sub :client-id "sub")
@@ -920,3 +1047,256 @@ socket buffers."
       (is (eql 1048576 (client-server-property c :maximum-packet-size)))
       (signals packet-too-large
         (publish c "t" (make-array 1100000 :element-type '(unsigned-byte 8)))))))
+
+(test listeners-added-and-removed-at-run-time
+  (with-test-broker ()
+    (let* ((first-listener (find-broker-listener *broker* *port*))
+           (l (add-broker-listener *broker* :host "127.0.0.1" :port 0))
+           (port (listener-port l)))
+      (is (equal (list first-listener l) (broker-listeners *broker*)))
+      (is (eq l (find-broker-listener *broker* port)))
+      (is (equal "127.0.0.1" (listener-host l)))
+      (is (null (listener-tls l)))
+      (with-test-client (sub :client-id "on-first")
+        (subscribe sub "added/#" :qos 1)
+        (let ((c (make-client :host "127.0.0.1" :port port :client-id "on-added")))
+          (connect c)
+          (unwind-protect
+               (progn
+                 (publish c "added/1" "one" :qos 1)
+                 (is (equal '("one") (payloads (receive-all sub))))
+                 (is (eq l (remove-broker-listener *broker* port)))
+                 (is (equal (list first-listener) (broker-listeners *broker*)))
+                 (signals mqtt-error (find-broker-listener *broker* port))
+                 (signals mqtt-error (remove-broker-listener *broker* port))
+                 ;; No longer accepting...
+                 (signals error (connect (make-client :host "127.0.0.1" :port port
+                                                      :client-id "too-late"
+                                                      :connect-timeout 2)))
+                 ;; ...but the connection it accepted continues.
+                 (is (connectedp c))
+                 (publish c "added/2" "two" :qos 1)
+                 (is (equal '("two") (payloads (receive-all sub)))))
+            (disconnect c))))
+      ;; The remaining listener still accepts.
+      (with-test-client (c :client-id "after-removal")
+        (is (connectedp c))))))
+
+(test add-listener-needs-running-broker
+  (let ((b (make-broker :listeners '((:host "127.0.0.1" :port 0)))))
+    (signals mqtt-error (add-broker-listener b :host "127.0.0.1" :port 0))
+    (start-broker b)
+    (stop-broker b)
+    (is (null (broker-listeners b)))
+    (signals mqtt-error (add-broker-listener b :host "127.0.0.1" :port 0))))
+
+;;; Scaling: subscribers that get the same PUBLISH share one encoding, and a
+;;; connection's writer sends what has queued up together.
+
+(defun raw-subscriber (port client-id subscriptions &optional properties)
+  "A raw connection subscribed to SUBSCRIPTIONS. Returns the socket."
+  (let* ((sock (usocket:socket-connect "127.0.0.1" port :element-type '(unsigned-byte 8)))
+         (s (usocket:socket-stream sock)))
+    (raw-connect s :client-id client-id)
+    (raw-send s (make-instance 'subscribe-packet :id 1 :subscriptions subscriptions
+                                                 :properties properties))
+    (raw-read s)
+    sock))
+
+(defun raw-publishes (sock n)
+  "Read N PUBLISH packets from SOCK, acknowledging QoS 1, or fewer if it ends."
+  (let ((s (usocket:socket-stream sock)))
+    (loop repeat n
+          for p = (loop for p = (raw-read s)
+                        until (or (member p '(nil :closed)) (typep p 'publish-packet))
+                        finally (return p))
+          while (typep p 'publish-packet)
+          do (when (= 1 (packet-qos p))
+               (raw-send s (make-instance 'puback-packet :id (packet-id p))))
+          collect p)))
+
+(test shared-encoding-keeps-per-subscriber-fields
+  ;; One PUBLISH to four subscribers whose copies differ in QoS, packet
+  ;; identifier, retain flag (Retain As Published, 3.8.3.1) and subscription
+  ;; identifiers (3.3.4): each gets its own fields although the encoding is
+  ;; shared.
+  (with-test-broker ()
+    (let ((socks '()))
+      (unwind-protect
+           (let ((a (raw-subscriber *port* "a" (list (make-subscription "t/#" :qos 1)
+                                                     (make-subscription "warm" :qos 1))
+                                    '(:subscription-identifiers (5))))
+                 (b (raw-subscriber *port* "b" (list (make-subscription
+                                                      "t/#" :qos 1 :retain-as-published t))))
+                 (c (raw-subscriber *port* "c" (list (make-subscription "t/#" :qos 0))))
+                 (d (raw-subscriber *port* "d" (list (make-subscription "t/#" :qos 1))
+                                    '(:subscription-identifiers (7)))))
+             (setf socks (list a b c d))
+             (with-test-client (pub :client-id "pub")
+               ;; Two messages put A's packet identifiers ahead of the others'.
+               (publish pub "warm" "1" :qos 1)
+               (publish pub "warm" "2" :qos 1)
+               (is (equal '(1 2) (mapcar #'packet-id (raw-publishes a 2))))
+               (publish pub "t/x" "m" :qos 1 :retain t)
+               (destructuring-bind (pa pb pc pd)
+                   (mapcar (lambda (sock) (first (raw-publishes sock 1))) (list a b c d))
+                 (dolist (p (list pa pb pc pd))
+                   (is (equal "t/x" (packet-topic p)))
+                   (is (equalp (utf8-encode "m") (packet-payload p))))
+                 (is (= 1 (packet-qos pa)))
+                 (is (= 3 (packet-id pa)))
+                 (is (not (packet-retain pa)))
+                 (is (equal '(5) (getf (packet-properties pa) :subscription-identifiers)))
+                 (is (= 1 (packet-qos pb)))
+                 (is (= 1 (packet-id pb)))
+                 (is-true (packet-retain pb))
+                 (is (null (getf (packet-properties pb) :subscription-identifiers)))
+                 (is (= 0 (packet-qos pc)))
+                 (is (null (packet-id pc)))
+                 (is (not (packet-retain pc)))
+                 (is (= 1 (packet-qos pd)))
+                 (is (= 1 (packet-id pd)))
+                 (is (equal '(7) (getf (packet-properties pd) :subscription-identifiers))))))
+        (dolist (sock socks) (ignore-errors (usocket:socket-close sock)))))))
+
+(test shared-encoding-is-shared
+  ;; Routing one message to two QoS 0 subscribers queues the same octets
+  ;; twice; QoS 1 subscribers get copies carrying their own identifiers.
+  (let ((broker (make-broker)))
+    (flet ((fake (client-id qos)
+             (let ((session (mqtt5::make-session client-id))
+                   (conn (make-instance 'mqtt5::broker-connection
+                                        :broker broker :transport nil :connect-deadline 0))
+                   (entry (mqtt5::make-sub-entry (make-subscription "s/#" :qos qos)
+                                                 "s/#" nil nil)))
+               (setf (mqtt5::conn-state conn) :connected
+                     (mqtt5::conn-session conn) session
+                     (mqtt5::session-connection session) conn
+                     (gethash client-id (broker-sessions broker)) session
+                     (gethash "s/#" (session-subscriptions session)) entry)
+               (trie-insert (mqtt5::broker-trie broker) "s/#" client-id entry)
+               (when (= qos 1) (setf (mqtt5::session-next-packet-id session) 40))
+               conn))
+           (queued (conn) (mqtt5::mailbox-drain (conn-outbox conn))))
+      (let ((q0a (fake "q0a" 0)) (q0b (fake "q0b" 0)) (q1a (fake "q1a" 1)) (q1b (fake "q1b" 1)))
+        (setf (mqtt5::session-next-packet-id (mqtt5::conn-session q1b)) 7)
+        (with-broker-lock (broker)
+          (mqtt5::publish-stored broker (mqtt5::make-stored-message
+                                         (make-message :topic "s/1" :payload "p" :qos 1))))
+        (let ((a (first (queued q0a))) (b (first (queued q0b)))
+              (c (first (queued q1a))) (d (first (queued q1b))))
+          (is (eq a b))
+          (is (not (eq c d)))
+          (is (= 41 (packet-id (decode-packet-octets c))))
+          (is (= 8 (packet-id (decode-packet-octets d))))
+          (is (equal "s/1" (packet-topic (decode-packet-octets d)))))))))
+
+(test writer-sends-queued-packets-in-order
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-connect s :client-id "w")
+      (let* ((conn (broker-conn-for *broker* "w"))
+             (tr (conn-transport conn)))
+        ;; While the writer cannot send, its queue builds up; then it sends
+        ;; the lot together, packets and pre-encoded octets alike, in order.
+        (bt:with-lock-held ((mqtt5::transport-send-lock tr))
+          (dotimes (i 20)
+            (let ((p (make-instance 'publish-packet :topic "w" :payload (format nil "~d" i))))
+              (mqtt5::conn-send conn (if (evenp i) p (encode-packet p)))))
+          (sleep 0.1))
+        (is (equal (loop for i below 20 collect (format nil "~d" i))
+                   (loop repeat 20
+                         collect (let ((p (raw-read s)))
+                                   (and (typep p 'publish-packet)
+                                        (utf8-decode (packet-payload p)))))))
+        ;; Packets queued before a close go out before the DISCONNECT.
+        (bt:with-lock-held ((mqtt5::transport-send-lock tr))
+          (mqtt5::conn-send conn (make-instance 'pingresp-packet))
+          (mqtt5::conn-close conn #x98)
+          (sleep 0.1))
+        (is (typep (raw-read s) 'pingresp-packet))
+        (let ((p (raw-read s)))
+          (is (typep p 'disconnect-packet))
+          (is (eql #x98 (and (typep p 'disconnect-packet) (packet-reason-code p)))))
+        (is (member (raw-read s) '(nil :closed)))))))
+
+(defclass gate-store (store)
+  ((pending :initform nil :accessor gate-pending)
+   (durable :initform 0 :accessor gate-durable))
+  (:documentation "A store whose durability the test controls."))
+
+(defmethod store-pending-lsn ((s gate-store)) (gate-pending s))
+(defmethod store-append ((s gate-store) record) (declare (ignore record)) 0)
+(defmethod store-wait ((s gate-store) lsn)
+  (loop repeat 500
+        until (>= (gate-durable s) lsn)
+        do (sleep 0.01))
+  (>= (gate-durable s) lsn))
+
+(test writer-holds-gated-packets
+  ;; A packet sent while a store record is not yet durable waits for it, as
+  ;; does everything queued after it; what was queued before goes out.
+  (with-test-broker ()
+    (with-raw-connection (s)
+      (raw-connect s :client-id "g")
+      (let* ((conn (broker-conn-for *broker* "g"))
+             (tr (conn-transport conn))
+             (store (make-instance 'gate-store)))
+        (flet ((send (name)
+                 (mqtt5::conn-send conn (make-instance 'publish-packet :topic name)))
+               (next-topic ()
+                 (let ((p (raw-read s))) (and (typep p 'publish-packet) (packet-topic p)))))
+          (setf (slot-value *broker* 'mqtt5::store) store)
+          (unwind-protect
+               (progn
+                 (bt:with-lock-held ((mqtt5::transport-send-lock tr))
+                   (send "ready")
+                   (setf (gate-pending store) 1)
+                   (send "gated")
+                   (setf (gate-pending store) nil)
+                   (send "after"))
+                 (is (equal "ready" (next-topic)))
+                 (sleep 0.3)
+                 (is (not (listen s)) "nothing passes the record that is not durable")
+                 (setf (gate-durable store) 1)
+                 (is (equal "gated" (next-topic)))
+                 (is (equal "after" (next-topic))))
+            (setf (slot-value *broker* 'mqtt5::store) nil)))))))
+
+;; Subscribers that take topic aliases and subscribers that do not get the
+;; same messages: the shared encoding goes to the latter unchanged, and the
+;; former get the alias, each with its own packet identifiers (3.3.2.3.4).
+(test shared-encoding-with-topic-aliases
+  (with-test-broker ()
+    (let ((socks '()))
+      (unwind-protect
+           (let* ((plain (raw-subscriber *port* "plain" (list (make-subscription "al/#" :qos 1))))
+                  (q0 (raw-subscriber *port* "q0" (list (make-subscription "al/#" :qos 0))))
+                  (aliased (usocket:socket-connect "127.0.0.1" *port*
+                                                   :element-type '(unsigned-byte 8)))
+                  (s (usocket:socket-stream aliased)))
+             (setf socks (list plain q0 aliased))
+             (raw-connect s :client-id "aliased" :properties '(:topic-alias-maximum 4))
+             (raw-send s (make-instance 'subscribe-packet
+                                        :id 1 :subscriptions (list (make-subscription "al/#"
+                                                                                      :qos 1))))
+             (raw-read s)
+             (dotimes (i 3)
+               (broker-publish *broker* "al/topic" (format nil "m~d" i) :qos 1))
+             (let ((ps (raw-publishes plain 3))
+                   (pa (raw-publishes aliased 3))
+                   (p0 (raw-publishes q0 3)))
+               (is (equal '("al/topic" "al/topic" "al/topic") (mapcar #'packet-topic ps)))
+               (is (equal '("al/topic" "al/topic" "al/topic") (mapcar #'packet-topic p0)))
+               (is (equal '("al/topic" "" "") (mapcar #'packet-topic pa)))
+               (is (equal '(1 1 1) (mapcar (lambda (p) (getf (packet-properties p) :topic-alias))
+                                           pa)))
+               (is (equal '(nil nil nil)
+                          (mapcar (lambda (p) (getf (packet-properties p) :topic-alias)) ps)))
+               (is (equal '(1 2 3) (mapcar #'packet-id ps)))
+               (is (equal '(1 2 3) (mapcar #'packet-id pa)))
+               (is (equal '(nil nil nil) (mapcar #'packet-id p0)))
+               (dolist (l (list ps pa p0))
+                 (is (equal '("m0" "m1" "m2")
+                            (mapcar (lambda (p) (utf8-decode (packet-payload p))) l))))))
+        (dolist (sock socks) (ignore-errors (usocket:socket-close sock)))))))

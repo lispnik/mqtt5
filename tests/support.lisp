@@ -81,6 +81,35 @@
 
 ;;; Raw socket access, for sending packets the client API refuses to build.
 
+;;; Log lines, for failure messages about intermittent problems.
+
+(defvar *collected-log* nil
+  "While WITH-COLLECTED-LOG runs, a cell holding the log lines, newest first.")
+
+(defvar *collected-log-lock* (bt:make-lock "collected log"))
+
+(defmacro with-collected-log (() &body body)
+  "Run BODY with every LOG-EVENT recorded for COLLECTED-LOG, from any thread."
+  (let ((saved (gensym)))
+    `(let ((,saved mqtt5:*log-function*))
+       (setf *collected-log* (list '())
+             mqtt5:*log-function*
+             (let ((cell *collected-log*))
+               (lambda (level control &rest args)
+                 (let ((line (format nil "~(~a~) ~a: ~?" level
+                                     (bt:thread-name (bt:current-thread)) control args)))
+                   (bt:with-lock-held (*collected-log-lock*)
+                     (push line (car cell)))))))
+       (unwind-protect (progn ,@body)
+         (setf mqtt5:*log-function* ,saved)))))
+
+(defun collected-log (&optional clear)
+  "The log lines recorded so far, oldest first. CLEAR starts afresh."
+  (when *collected-log*
+    (bt:with-lock-held (*collected-log-lock*)
+      (prog1 (reverse (car *collected-log*))
+        (when clear (setf (car *collected-log*) '()))))))
+
 (defmacro with-raw-connection ((stream &key (host "127.0.0.1") (port '*port*)) &body body)
   (let ((sock (gensym)))
     `(let* ((,sock (usocket:socket-connect ,host ,port :element-type '(unsigned-byte 8)))
@@ -108,25 +137,40 @@
 
 ;;; A scripted fake server, for client edge cases our broker never produces.
 
+(defun accept-unless-stopped (listener stopped)
+  "Accept a connection on LISTENER, or return NIL once STOPPED (a function of
+no arguments) returns true. Whoever stops the accepting thread must join it
+before closing LISTENER: on Linux, closing a listening socket does not wake a
+thread blocked in accept, and once its descriptor is reused that thread
+accepts connections meant for someone else, such as a broker in a later test."
+  (loop
+    (when (funcall stopped) (return nil))
+    (when (usocket:wait-for-input listener :timeout 0.1 :ready-only t)
+      (return (usocket:socket-accept listener :element-type '(unsigned-byte 8))))))
+
 (defmacro with-fake-server ((port-var stream-var) script &body body)
   "Accept one connection on a free port and run SCRIPT (forms using
 STREAM-VAR) in a thread while BODY runs."
-  (let ((listener (gensym)) (thread (gensym)) (sock (gensym)))
+  (let ((listener (gensym)) (thread (gensym)) (sock (gensym)) (done (gensym)))
     `(let* ((,listener (usocket:socket-listen "127.0.0.1" 0 :reuse-address t
                                                             :element-type '(unsigned-byte 8)))
             (,port-var (usocket:get-local-port ,listener))
+            (,done nil)
             (,thread (bt:make-thread
                       (lambda ()
-                        (let ((,sock (usocket:socket-accept ,listener
-                                                            :element-type '(unsigned-byte 8))))
-                          (unwind-protect
-                               (let ((,stream-var (usocket:socket-stream ,sock)))
-                                 (ignore-errors ,script))
-                            (ignore-errors (usocket:socket-close ,sock)))))
+                        (let ((,sock (accept-unless-stopped ,listener (lambda () ,done))))
+                          (when ,sock
+                            (unwind-protect
+                                 (let ((,stream-var (usocket:socket-stream ,sock)))
+                                   (ignore-errors ,script))
+                              (ignore-errors (usocket:socket-close ,sock))))))
                       :name "fake server")))
        (unwind-protect (progn ,@body)
-         (ignore-errors (usocket:socket-close ,listener))
-         (mqtt5::join-quietly ,thread 3)))))
+         ;; See ACCEPT-UNLESS-STOPPED: the listener is closed only after the
+         ;; thread has stopped accepting.
+         (setf ,done t)
+         (mqtt5::join-quietly ,thread 3)
+         (ignore-errors (usocket:socket-close ,listener))))))
 
 (defun fake-accept (stream &rest connack-initargs)
   "Read CONNECT and answer with CONNACK."
@@ -148,7 +192,9 @@ STREAM-VAR) in a thread while BODY runs."
 
 (defun ensure-pki ()
   "Create a CA, a server certificate for localhost/127.0.0.1 and a client
-certificate with openssl. Returns the directory, or NIL without openssl."
+certificate with openssl, plus a rogue CA and client certificate, and a second
+CA (ca2) with a second server certificate (server2, CN localhost-2). Returns
+the directory, or NIL without openssl."
   (or *pki-dir*
       (when (program-available-p "openssl")
         (let* ((dir (uiop:ensure-directory-pathname
@@ -175,6 +221,11 @@ openssl req -x509 -new -key rogue-ca.key -sha256 -days 365 -subj '/CN=rogue CA' 
 openssl ecparam -name prime256v1 -genkey -noout -out rogue-client.key
 openssl req -new -key rogue-client.key -subj '/CN=mqtt5-client' -out rogue-client.csr
 openssl x509 -req -in rogue-client.csr -CA rogue-ca.crt -CAkey rogue-ca.key -CAcreateserial -days 365 -sha256 -extfile client.ext -out rogue-client.crt
+openssl ecparam -name prime256v1 -genkey -noout -out ca2.key
+openssl req -x509 -new -key ca2.key -sha256 -days 365 -subj '/CN=mqtt5 test CA 2' -out ca2.crt -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign'
+openssl ecparam -name prime256v1 -genkey -noout -out server2.key
+openssl req -new -key server2.key -subj '/CN=localhost-2' -out server2.csr
+openssl x509 -req -in server2.csr -CA ca2.crt -CAkey ca2.key -CAcreateserial -days 365 -sha256 -extfile server.ext -out server2.crt
 chmod 755 . ; chmod 644 *" d))
            :output nil :error-output nil)
           (setf *pki-dir* dir)))))

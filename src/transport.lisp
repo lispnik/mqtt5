@@ -32,7 +32,10 @@
   key
   key-password
   hostname
-  alpn-protocols)
+  alpn-protocols
+  ;; What a server handshake needs, loaded and checked once by the backend
+  ;; (SERVER-TLS-STATE). Never shared between options objects.
+  (server-state nil))
 
 (defun make-tls-options (&key backend (verify :default) ca-file ca-directory
                            certificate key key-password hostname alpn-protocols)
@@ -102,6 +105,35 @@ binary TLS stream and the IO mode (:FULL-DUPLEX or :POLLED)."))
 (defgeneric tls-backend-server-stream (backend socket options)
   (:documentation "Perform a server TLS handshake over usocket SOCKET. Returns the
 binary TLS stream and the IO mode."))
+
+(defgeneric tls-backend-prepare-server (backend options)
+  (:documentation "Load and check everything a server handshake with OPTIONS
+needs (certificate chain, private key, CA certificates), signalling an error if
+any of it is missing or unusable, including a key that does not match the
+certificate. Returns a backend-specific object, which SERVER-TLS-STATE keeps
+in OPTIONS for TLS-BACKEND-SERVER-STREAM."))
+
+(defvar *tls-prepare-lock* (bt:make-lock "mqtt5 TLS prepare"))
+
+(defun server-tls-state (options)
+  "The backend's prepared server state for OPTIONS, preparing it on first use.
+Files are read once per options object: to pick up changed files, prepare a
+fresh copy (PREPARE-SERVER-TLS)."
+  (or (tls-options-server-state options)
+      (bt:with-lock-held (*tls-prepare-lock*)
+        (or (tls-options-server-state options)
+            (setf (tls-options-server-state options)
+                  (tls-backend-prepare-server
+                   (find-tls-backend (tls-options-backend options)) options))))))
+
+(defun prepare-server-tls (tls)
+  "A fresh TLS-OPTIONS for a listener, made from TLS (T, a TLS-OPTIONS or a
+plist) with its certificate, key and CA files loaded and checked now. Signals
+an error if they are unusable."
+  (let ((options (copy-tls-options (ensure-tls-options tls))))
+    (setf (tls-options-server-state options) nil)
+    (server-tls-state options)
+    options))
 
 (defstruct (peer-certificate (:constructor make-peer-certificate (common-names fingerprint)))
   "The TLS peer's certificate, in a form independent of the TLS backend."
@@ -175,16 +207,82 @@ presented none.")
                                 :tls-backend backend
                                 :peer (socket-peer-string sock)))))
 
-(defun open-transport (host port &key tls (connect-timeout 30) websocket websocket-headers)
-  "Connect to HOST:PORT, with TLS if TLS is true (T, a TLS-OPTIONS, or a plist
-of MAKE-TLS-OPTIONS arguments). WEBSOCKET, a request path, carries MQTT over
-WebSocket (section 6), with WEBSOCKET-HEADERS added to the handshake."
+;;; Connecting. With a timeout, usocket 0.9.0's SOCKET-CONNECT on SBCL connects
+;;; without blocking and polls getpeername until the socket has a peer. On
+;;; Linux a refused connection leaves getpeername failing with ENOTCONN, which
+;;; it takes for "still connecting", so a connection to a server that is down
+;;; took the whole timeout instead of failing at once (30 s by default, per
+;;; server of a failover list). On SBCL we wait for the socket to become
+;;; writable ourselves and then ask it for its error (SO_ERROR).
+
+#+sbcl
+(defun socket-pending-errno (socket)
+  "The socket's pending error (SO_ERROR): 0 once connected, else the errno."
+  (sb-alien:with-alien ((err sb-alien:int 0)
+                        (len (sb-alien:unsigned 32) (sb-alien:alien-size sb-alien:int :bytes)))
+    (if (minusp (sb-alien:alien-funcall
+                 (sb-alien:extern-alien "getsockopt"
+                                        (function sb-alien:int sb-alien:int sb-alien:int
+                                                  sb-alien:int (* sb-alien:int)
+                                                  (* (sb-alien:unsigned 32))))
+                 (sb-bsd-sockets:socket-file-descriptor socket)
+                 sb-bsd-sockets-internal::sol-socket sb-bsd-sockets-internal::so-error
+                 (sb-alien:addr err) (sb-alien:addr len)))
+        (sb-alien:get-errno)
+        err)))
+
+#+sbcl
+(defun connect-error (errno)
+  (error (or (usocket::map-errno-error errno) 'usocket:socket-error) :socket nil))
+
+(defun tcp-connect (host port timeout)
+  "A usocket stream socket connected to HOST:PORT, with TCP_NODELAY. Signals a
+USOCKET:SOCKET-ERROR if the connection fails, USOCKET:TIMEOUT-ERROR if it has
+not been made in TIMEOUT seconds (NIL: no limit)."
   ;; :CONNECTION-TIMEOUT, not :TIMEOUT: usocket also makes :TIMEOUT the
   ;; stream's read timeout, which would drop any connection idle for longer
-  ;; than CONNECT-TIMEOUT even though keep alive is what bounds idleness.
-  (let ((sock (usocket:socket-connect host port :element-type 'octet
-                                                :connection-timeout connect-timeout
-                                                :nodelay t))
+  ;; than the connect timeout even though keep alive is what bounds idleness.
+  #-sbcl
+  (usocket:socket-connect host port :element-type 'octet :connection-timeout timeout
+                                    :nodelay t)
+  #+sbcl
+  (let* ((remote (first (usocket:get-hosts-by-name (usocket:host-to-hostname host))))
+         (socket (make-instance (if (= 16 (length remote))
+                                    'sb-bsd-sockets:inet6-socket
+                                    'sb-bsd-sockets:inet-socket)
+                                :type :stream :protocol :tcp))
+         (ok nil))
+    (unwind-protect
+         (progn
+           (setf (sb-bsd-sockets:sockopt-tcp-nodelay socket) t
+                 (sb-bsd-sockets:non-blocking-mode socket) t)
+           (handler-case (sb-bsd-sockets:socket-connect socket remote port)
+             (sb-bsd-sockets:operation-in-progress ()
+               (unless (sb-sys:wait-until-fd-usable
+                        (sb-bsd-sockets:socket-file-descriptor socket) :output timeout)
+                 (error 'usocket:timeout-error :socket nil))
+               (let ((errno (socket-pending-errno socket)))
+                 (unless (zerop errno) (connect-error errno))))
+             (sb-bsd-sockets:socket-error (e)
+               (connect-error (sb-bsd-sockets::socket-error-errno e))))
+           (setf (sb-bsd-sockets:non-blocking-mode socket) nil)
+           (prog1 (usocket::make-stream-socket
+                   :socket socket
+                   :stream (sb-bsd-sockets:socket-make-stream
+                            socket :input t :output t :buffering :full
+                                   :element-type 'octet :serve-events nil))
+             (setf ok t)))
+      (unless ok (ignore-errors (sb-bsd-sockets:socket-close socket :abort t))))))
+
+(defun open-transport (host port &key tls (connect-timeout 30) websocket websocket-headers
+                                     proxy)
+  "Connect to HOST:PORT, with TLS if TLS is true (T, a TLS-OPTIONS, or a plist
+of MAKE-TLS-OPTIONS arguments). WEBSOCKET, a request path, carries MQTT over
+WebSocket (section 6), with WEBSOCKET-HEADERS added to the handshake. PROXY, a
+PROXY, tunnels the connection through it (proxy.lisp)."
+  (let ((sock (if proxy
+                  (funcall 'open-proxy-tunnel proxy host port connect-timeout)
+                  (tcp-connect host port connect-timeout)))
         (ok nil))
     (unwind-protect
          (let ((transport
@@ -238,18 +336,37 @@ it down."
         (error (or (transport-shut-reason transport)
                    (make-condition 'connection-lost :message (princ-to-string e))))))))
 
+(defun write-octets-in-chunks (transport stream octets)
+  ;; In chunks, so a large packet going out slowly is not mistaken for a
+  ;; stalled one.
+  (loop for start from 0 below (length octets) by +send-chunk+
+        do (mark-send-progress transport)
+           (write-sequence octets stream
+                           :start start
+                           :end (min (length octets) (+ start +send-chunk+)))))
+
 (defun transport-send-octets (transport octets)
   "Write OCTETS and flush. Signals CONNECTION-LOST if the transport is closed or
 the write fails, including when the write timeout shuts it down."
   (with-transport-send (stream transport)
-    ;; In chunks, so a large packet going out slowly is not mistaken for a
-    ;; stalled one.
-    (loop for start from 0 below (length octets) by +send-chunk+
-          do (mark-send-progress transport)
-             (write-sequence octets stream
-                             :start start
-                             :end (min (length octets) (+ start +send-chunk+)))))
+    (write-octets-in-chunks transport stream octets))
   octets)
+
+(defconstant +send-batch-bytes+ 65536
+  "Bytes TRANSPORT-SEND-OCTETS-LIST writes under one hold of the send lock.")
+
+(defun transport-send-octets-list (transport list)
+  "Write the octet vectors in LIST in order, as TRANSPORT-SEND-OCTETS would, but
+flushing once per +SEND-BATCH-BYTES+ rather than once per vector: queued
+packets go out in as few writes as the stream allows. The send lock is
+released between groups, since a polled transport's reader needs it."
+  (loop while list
+        do (with-transport-send (stream transport)
+             (loop with bytes = 0
+                   while (and list (< bytes +send-batch-bytes+))
+                   do (let ((octets (pop list)))
+                        (write-octets-in-chunks transport stream octets)
+                        (incf bytes (length octets)))))))
 
 (defgeneric stream-send-close (stream code)
   (:documentation "Send STREAM's protocol-level close message, with status CODE
@@ -374,5 +491,5 @@ transport, before a reader exists) may call this."
 (defun open-listener (host port)
   (usocket:socket-listen host port :reuse-address t :element-type 'octet :backlog 128))
 
-(defun listener-port (listener)
-  (usocket:get-local-port listener))
+(defun listener-socket-port (socket)
+  (usocket:get-local-port socket))

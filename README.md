@@ -166,6 +166,75 @@ The client also handles:
 - Disconnects: `disconnect` takes a reason code and can change the session
   expiry.
 
+### Several servers
+
+`:servers` replaces `:host`, `:port` and `:url` with a list of servers to try
+in turn. Each entry is a URL as for `:url`, a list `(host [port])`, or a plist
+with `:host`, `:port`, `:tls`, `:websocket`, `:proxy`, `:username` and
+`:password`. The client's own `:tls`, `:websocket` and `:proxy` are the
+defaults for entries that leave them out; a URL decides TLS and WebSocket
+itself (with the client's `:tls` options for `mqtts://` and `wss://`). A user
+name and password in an entry are used for that server instead of the
+client's.
+
+```lisp
+(mqtt5:make-client :servers '("mqtts://a.example.com" "mqtts://b.example.com"
+                              ("10.0.0.7" 1883))
+                   :tls '(:ca-file "ca.crt")
+                   :client-id "plant-7" :auto-reconnect t)
+```
+
+`connect` always starts with the first server and moves on to the next when
+one cannot be reached or refuses. Only the last server's failure is
+signalled, with `retry-connect`, which tries them all again starting with the
+one that failed last. A refusal that another server would repeat (the ones
+that end auto-reconnect, above) is signalled at once.
+
+Reconnection works in rounds: each round tries the server the client was
+connected to first, since most drops are brief, then the others in list
+order, wrapping around. The backoff delay is applied between rounds, not
+between the servers of one round. `client-current-server` returns the host
+and port the client is connected to (or last tried), and the index of its
+entry in `:servers`.
+
+A Server Reference (4.11) takes the client off the list for that connection:
+on reconnection it is followed at once, ahead of the rest of the round, and on
+`connect` the `use-server-reference` restart is offered for the refusal that
+is signalled (the last server's). The servers already tried count as tried
+for the redirect loop check. A new `connect` starts from the list again, and so,
+with several servers, does the round after one that failed.
+
+### Proxies
+
+`:proxy` connects through an HTTP proxy (the CONNECT method, with Basic
+authentication) or a SOCKS5 proxy (RFC 1928, with RFC 1929 user name and
+password). TLS and the WebSocket handshake run through the tunnel, so the
+broker's certificate is still verified against the broker's host name.
+
+```lisp
+(mqtt5:make-client :host "broker.example.com" :tls t
+                   :proxy "http://user:secret@proxy.corp:3128")
+(mqtt5:make-client :host "broker.example.com"
+                   :proxy "socks5h://127.0.0.1:9050")   ; the proxy resolves the name
+(mqtt5:make-client :host "broker.example.com"
+                   :proxy (mqtt5:make-proxy :type :socks5 :host "proxy" :port 1080
+                                            :username "u" :password "p"))
+```
+
+The URL schemes are `http://` (default port 8080), `socks5://` (the client
+resolves the broker's host name and sends the address) and `socks5h://` (the
+proxy resolves it, for names only the proxy can see). `:proxy` also takes the
+result of `make-proxy`, or a plist of its arguments: `:type` (`:http`,
+`:socks5` or `:socks5h`), `:host`, `:port`, `:username` and `:password`. `:connect-timeout` bounds connecting
+to the proxy and, separately, its handshake. A refusal, failed authentication
+or a proxy that cannot reach the broker signals `proxy-error`; auto-reconnect
+treats it as any other failed connection.
+
+Environment variables are read only when asked for: `:proxy :environment`
+uses `ALL_PROXY` (or `all_proxy`; a URL as above, `http://` if it has no
+scheme) unless `NO_PROXY` (or `no_proxy`, a comma-separated list of host
+names and domain suffixes, or `*`) names the broker's host.
+
 ### Restarts
 
 Some client errors have restarts, so a handler (or you, in the debugger) can
@@ -179,7 +248,7 @@ condition, so it can be passed straight to `handler-bind`:
 | `publish` above the server's maximum QoS | `operation-failed` (`#x9B`) | `downgrade-qos` |
 | `publish` with retain the server does not support | `operation-failed` (`#x9A`) | `publish-without-retain` |
 | `publish` with a property it may not send | `invalid-publish-property` | `drop-property` |
-| `connect`, any error | | `retry-connect` |
+| `connect`, any error (with `:servers`, the last server's) | | `retry-connect` |
 | `connect` refused with `#x9C`/`#x9D` and a Server Reference | `connection-refused` | `use-server-reference` |
 
 ```lisp
@@ -227,7 +296,8 @@ stays registered, so a late acknowledgement still completes it.
 
 While a hook runs, `mqtt5:*connection*` is the client's connection, readable
 with `connection-client-id`, `connection-username`, `connection-peer-address`,
-`connection-peer-port`, `connection-connected-at` (a universal time) and
+`connection-peer-port`, `connection-connected-at` (a universal time),
+`connection-connect-properties` (the CONNECT packet's properties, a plist) and
 `connection-peer-certificate`. With a TLS listener that receives a client
 certificate, the last returns a `peer-certificate` with
 `peer-certificate-common-names` and `peer-certificate-fingerprint` (SHA-256
@@ -245,6 +315,57 @@ An error signalled by `authenticate`, `enhanced-authenticate`,
 `authorize-publish` or `authorize-subscribe` is logged and answered with `#x80`
 (Unspecified error): the CONNACK refuses the connection, or the PUBACK or
 SUBACK entry refuses that one request, and the client stays connected.
+
+`authenticate` may return a plist of CONNACK properties as a second value,
+and `enhanced-authenticate` as a fourth (with `:success` or a refusing reason
+code). A refusal can explain itself, and an accepted client can be told more:
+
+```lisp
+:authenticate (lambda (client-id username password)
+                (cond ((banned-p username)
+                       (values #x8A '(:reason-string "banned until Monday"
+                                      :user-properties (("retry-after" . "2026-12-21")))))
+                      ((check-password username password)
+                       (values t '(:server-keep-alive 30
+                                   :user-properties (("tier" . "gold")))))))
+```
+
+| Property | On |
+| --- | --- |
+| `:reason-string`, `:user-properties` | any CONNACK |
+| `:server-reference` | a `#x9C` (Use another server) or `#x9D` (Server moved) refusal |
+| `:server-keep-alive` | success; the broker enforces it |
+| `:session-expiry-interval` | success; still capped by `:maximum-session-expiry-interval` |
+| `:response-information` | success; sent only if the client asked for it (MQTT-3.1.2-28) |
+
+The broker sets the other CONNACK properties itself. Any other property, a
+malformed value, or a reason code CONNACK cannot carry refuses the client with
+`#x80` and logs the hook's mistake. A client that sets Request Problem
+Information to 0 gets no reason string or user properties (MQTT-3.1.2-29), and
+both are left out rather than exceed the client's maximum packet size
+(MQTT-3.2.2-19, MQTT-3.2.2-20).
+
+Server redirection (4.11) sends clients to another broker, which our client
+follows with `use-server-reference` or, for a DISCONNECT, by auto-reconnecting
+there:
+
+```lisp
+;; Refuse every client that authenticates with #x9C and a Server Reference
+;; (#x9D, Server moved, with :redirect-permanent t).
+(mqtt5:make-broker :redirect "other.example.com:1883")
+
+;; Drain a running broker: refer new clients, then move the connected ones.
+(setf (mqtt5:broker-redirect *broker*) "other.example.com:1883")
+(mqtt5:broker-redirect-clients *broker* "other.example.com:1883"
+                               :reason-string "maintenance")
+
+;; One client, permanently.
+(mqtt5:broker-disconnect-client *broker* "sensor-7" :reason-code #x9D
+                                :server-reference "new.example.com")
+```
+
+The authentication hook can redirect particular clients by refusing with
+`#x9C` or `#x9D` and a `:server-reference`.
 
 Notification hooks run after the event, outside the broker lock, so they may
 call the broker API. Errors they signal are logged.
@@ -276,7 +397,9 @@ Administration:
 | --- | --- |
 | `broker-clients` | Connections of the connected clients, oldest first |
 | `broker-session-ids` | Client identifiers of all sessions, connected or not |
-| `broker-disconnect-client` | Disconnect a client (DISCONNECT `#x98` by default); the session stays |
+| `broker-disconnect-client` | Disconnect a client (DISCONNECT `#x98` by default, `#x9C` with `:server-reference`; optional `:reason-string`); the session stays |
+| `broker-redirect-clients` | Disconnect every connected client with `#x9C` (or `#x9D` with `:permanent t`) and a Server Reference |
+| `broker-redirect`, `broker-redirect-permanent` | The Server Reference new clients are refused with (`setf`-able; `nil` for none) |
 | `broker-delete-session` | Discard a session, disconnecting its client |
 | `broker-retained-messages` | Retained messages matching a filter (default `#`) |
 | `broker-clear-retained` | Delete the retained messages matching a filter |
@@ -300,6 +423,18 @@ Each connection's outbound queue holds at most `:max-send-queue` packets
 dropped, so a subscriber that stops reading cannot exhaust the broker's
 memory. QoS 1/2 delivery is already bounded by the client's receive maximum
 and `:max-queued-messages`.
+
+When a client's CONNECT advertises a Topic Alias Maximum, the broker sends
+it topic aliases: the first PUBLISH on a topic assigns an alias and later ones
+carry only the alias and an empty topic name. When all of the client's
+aliases are in use, the least recently used one is reassigned. Aliases belong
+to one network connection, so a client that reconnects (even resuming its
+session) starts afresh and resent messages carry their full topic. Topics
+shorter than `:outbound-topic-alias-minimum-length` characters (default 4)
+are always sent in full, as is a message that only fits within the client's
+maximum packet size without the alias property. `:outbound-topic-aliases nil`
+turns this off. Our client accepts up to `:topic-alias-maximum` aliases
+(default 16; 0 to refuse them).
 
 Resource limits stop one client from exhausting the broker. All but
 `:max-topic-levels` are unlimited by default, so set them on a broker that
@@ -360,11 +495,16 @@ Supported:
   cancels the will.
 - **Message expiry:** applies to retained and queued messages.
 - **Flow control:** receive maximum in both directions.
-- **Client topic aliases:** inbound aliases from clients are honoured.
+- **Topic aliases:** inbound aliases from clients are honoured, and PUBLISH
+  packets to a client that advertised a Topic Alias Maximum use aliases
+  (`:outbound-topic-aliases`, see below).
 - **Limits and keep alive:** maximum packet size in both directions, maximum
   QoS, server keep alive and keep-alive enforcement.
 - **Authentication:** enhanced authentication and re-authentication
   (`:enhanced-authenticate`).
+- **CONNACK from hooks and server redirection:** reason strings, user
+  properties and server keep alive from the authentication hook; Server
+  Reference in CONNACK and DISCONNECT (4.11).
 - **Protocol errors:** CONNACK/DISCONNECT reason codes for errors. MQTT 3.1.1
   clients are refused with a 3.1.1-format CONNACK they can read.
 
@@ -386,7 +526,45 @@ yourself, two restarts are available:
 `valid-reason-code-p` tells whether a packet kind (`:puback`, `:suback`, ...)
 may carry a code.
 
-There is no bridging.
+### Listeners at run time
+
+A running broker's listeners can change without a restart. `broker-listeners`
+lists them as `listener` objects, in the order they were opened (those of
+`:listeners` first), with readers `listener-port`, `listener-host` and
+`listener-tls`. Functions that take a listener also accept its local port,
+and `find-broker-listener` looks one up. `broker-listener-port` still gives
+the port of the listener at an index.
+
+```lisp
+;; Open another listener; the arguments are those of a :listeners plist.
+(defvar *wss* (mqtt5:add-broker-listener *broker* :port 8884 :websocket "/mqtt"
+                                         :tls '(:certificate "server.crt"
+                                                :key "server.key")))
+
+;; A renewed certificate: new handshakes use it, connections already
+;; established keep theirs.
+(mqtt5:reload-listener-tls *broker* 8883)                    ; same files, read again
+(mqtt5:reload-listener-tls *broker* 8883 '(:certificate "new.crt" :key "new.key"
+                                           :ca-file "ca.crt" :verify :required))
+
+;; Stop accepting on a listener.
+(mqtt5:remove-broker-listener *broker* *wss*)
+```
+
+`reload-listener-tls` loads and checks the certificate, key and CA files
+before it changes anything: an unreadable file, a file with no certificate, or
+a key that does not belong to the certificate signals an error and the old
+settings stay in force. `add-broker-listener` checks them the same way before
+it binds the port, and so does `start-broker` for the listeners it opens.
+Settings are read from the files once, when loaded, not at each handshake;
+call `reload-listener-tls` after replacing the files. A client that resumes a
+TLS 1.3 session from before the reload may not be shown the new certificate
+until it makes a full handshake.
+
+`remove-broker-listener` closes the listening socket; the connections it
+accepted continue until they end or are closed with
+`broker-disconnect-client`. Listeners added at run time last until
+`stop-broker`: a later `start-broker` opens only those given to `make-broker`.
 
 ### Persistence
 
@@ -474,6 +652,89 @@ when it returns, and can be overridden for one that writes in the background:
 | `store-wait` | `t`. Waits for an LSN to be durable; returns `nil` if the store failed |
 | `store-compact-wanted-p` | `nil`. True asks for a `store-replace` with a snapshot |
 | `store-failed` | `nil`. The condition the store failed with |
+
+### Bridging
+
+A bridge connects the broker to another broker, as a client, and forwards
+messages between them, like a mosquitto bridge:
+
+```lisp
+(mqtt5:make-broker
+ :bridges (list (list "hq"                        ; the bridge's name
+                      :url "mqtts://hq.example.com"
+                      :username "site1" :password "secret"
+                      :topics '(("sensors/#" :direction :out :qos 1 :remote-prefix "site1/")
+                                ("commands/#" :direction :in :qos 1 :remote-prefix "site1/")
+                                ("chat/#" :direction :both)))))
+```
+
+`:bridges` takes bridges from `make-bridge`, or lists of its arguments.
+`(make-bridge name &key ...)` accepts the connection arguments of
+`make-client` (`:host`, `:port`, `:url`, `:tls`, `:websocket`,
+`:websocket-headers`, `:username`, `:password`, `:keep-alive`,
+`:connect-timeout`, `:reconnect-delay`, `:max-reconnect-delay`), plus:
+
+| Argument | Default | Meaning |
+| --- | --- | --- |
+| `:client-id` | `"<host name>.<name>"` | The bridge's client identifier at the remote broker |
+| `:clean-start`, `:session-expiry-interval` | `nil`, 3600 | The bridge resumes its session at the remote broker |
+| `:session-store` | a new memory store | Holds QoS 1/2 messages until the remote broker acknowledges them; pass a `make-file-store` to keep them across a restart of this process too |
+| `:topics` | none | The forwarding rules, below |
+| `:max-queued-messages` | 10000 | Local messages waiting for the bridge's client (while the first connection is made, say); newer ones are dropped beyond it |
+| `:client-options` | none | More `make-client` arguments, such as `:user-properties` |
+
+A rule is a pattern, or `(pattern &key (direction :out) (qos 0) local-prefix
+remote-prefix)`, with mosquitto's `topic pattern direction qos local-prefix
+remote-prefix` meaning: locally the rule covers `local-prefix` + pattern,
+remotely `remote-prefix` + pattern, and a forwarded message has the one prefix
+replaced by the other. `:out` forwards local messages to the remote broker,
+`:in` remote messages to this one, `:both` both. With an empty pattern the
+prefixes are full topic names, which renames a single topic. A message matching
+several rules is forwarded once, by the first.
+
+- **QoS:** a message is forwarded at the lower of the rule's QoS and its own.
+  Outgoing QoS 1/2 messages go through the bridge's session store, so a remote
+  outage loses none of them: the client keeps them and sends them when it
+  reconnects. A message from the remote broker is acknowledged after it has
+  been published locally (and, with a broker store, made durable).
+- **Loops:** remote subscriptions use No Local, so what the bridge publishes is
+  not sent back to it, and messages that came in over a bridge are never sent
+  back out over the same bridge. They do go out over the broker's other
+  bridges.
+- **Retained messages:** remote subscriptions use Retain As Published and ask
+  for the remote broker's retained messages, so retained state, deletions
+  included, propagates in both directions. When it starts, a bridge also
+  forwards the local retained messages its `:out` rules match.
+- **Properties:** user properties, content type, payload format indicator,
+  response topic and correlation data are passed on unchanged (the response
+  topic is not remapped). The message expiry interval is passed on, reduced by
+  the time the message waited in the bridge's queue (for a retained message,
+  since it was published), but not by time spent queued in the client during
+  an outage. Topic aliases and
+  subscription identifiers belong to one connection and are dropped.
+- **Hooks:** the bridge is trusted. Messages from the remote broker are
+  published as `broker-publish` publishes them: `authorize-publish` and
+  `on-publish` are not called, and the local subscriptions of `:out` rules are
+  not checked by `authorize-subscribe`. What the bridge may do at the remote
+  broker is that broker's decision.
+
+Bridges start with `start-broker`, in the background: a remote broker that is
+down only delays the connection, which the bridge retries with exponential
+backoff, as it does after a lost connection. `stop-broker` stops them first,
+discarding local messages not yet handed to the bridge's client. After a
+reconnection without a session at the remote broker, the bridge subscribes
+again.
+
+| Function | Does |
+| --- | --- |
+| `(broker-add-bridge broker bridge)` | Add a bridge (or a list of `make-bridge` arguments), starting it if the broker is running |
+| `(broker-remove-bridge broker bridge-or-name)` | Stop and remove a bridge; true if it was there |
+| `(broker-bridges broker)`, `(broker-bridge broker name)` | The bridges; one by name |
+| `(bridge-state bridge)` | `:stopped`, `:connecting` (not connected yet), `:connected` or `:reconnecting` |
+| `(bridge-status bridge)` | A plist: `:name`, `:state`, `:address`, `:client-id`, `:connects`, `:connected-at` (a universal time), `:last-error`, `:messages-out`, `:messages-in`, `:messages-dropped`, `:queued` |
+
+The bridge logs its connections and disconnections through
+`*log-function*`.
 
 ## Logging
 
@@ -587,18 +848,24 @@ client.
 
 ## Tests
 
-`make test` runs 1006 checks:
+`make test` runs 1420 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.
 - **Topics:** matching, including the `$` rules, and the subscription trie.
 - **Broker features:** end to end through the client and through raw sockets.
-- **Client edge cases:** scripted with a fake server.
+- **Client edge cases:** scripted with a fake server, server lists and
+  failover, and HTTP CONNECT and SOCKS5 proxies (written in the tests) with
+  and without authentication, over TCP, TLS and WebSocket.
 - **TLS:** both backends on both sides, including mutual TLS, a rogue CA,
-  host-name mismatch and concurrent traffic on one connection.
+  host-name mismatch, concurrent traffic on one connection, and certificates
+  reloaded on a running listener.
 - **WebSocket:** the handshake and framing rules, ws and wss with both TLS
   backends, and frames arriving in short reads.
 - **Interoperability:** with Eclipse Mosquitto, over TCP, TLS and WebSocket.
+- **Bridging:** two brokers bridged in each direction, prefix remapping, no
+  loops with `:both`, retained state, QoS 1 messages kept while the remote
+  broker restarts, and a bridge to mosquitto.
 - **Persistence:** restarts with both stores, all sync modes and a custom
   store, torn logs, compaction, and a broker process killed with `kill -9`
   while clients publish. Client session stores are tested against a scripted
@@ -619,6 +886,70 @@ prints its seed so it can be reproduced.
 CI (`.github/workflows/test.yml`) runs the tests, the examples and a short
 fuzz run on Linux. It uses the dependency versions pinned in `ocicl.csv`, and
 it fails if any test was skipped.
+
+## Performance
+
+`make bench` runs `bench/broker-bench.lisp`, which takes under 30 seconds.
+Each scenario starts its own broker and drives it from raw sockets in the same
+process:
+
+- **fan-in:** `BENCH_PUBLISHERS` (8) publishers to one subscriber, QoS 0 and 1.
+- **fan-out:** one publisher to `BENCH_SUBSCRIBERS` (50) subscribers.
+- **connections:** connect `BENCH_CONNECTIONS` (1000) clients; connections per
+  second and memory per connection.
+- **trie:** `BENCH_SUBSCRIPTIONS` (100,000) subscriptions with wildcards in
+  the subscription trie; insert and match rates.
+- **route:** the work one PUBLISH does under the broker lock, timed on the
+  thread's CPU clock.
+- **store:** QoS 1 fan-in with a file store.
+
+Throughput runs report messages per second, p50 and p99 latency, and CPU
+time, bytes consed and broker flushes per message. `BENCH_SCENARIOS`
+(comma-separated) picks scenarios, `BENCH_SECONDS`, `BENCH_PAYLOAD` and
+`BENCH_WINDOW` set the run length, payload size and messages in flight per
+publisher, and `BENCH_PROFILE=flat` or `graph` profiles each scenario with
+sb-sprof.
+
+These numbers come from an 8-core Apple M-series laptop (SBCL 2.6.8,
+64-byte payloads) that was running other heavy work at the time. They are
+medians of three runs, alternating between old and new code, and runs varied
+by up to 40%. Treat them as relative, not as capacity figures:
+
+| Scenario | Before | After |
+|---|---|---|
+| fan-in 8→1 QoS 0 | 115k msg/s, p50 1.4 ms | 172k msg/s, p50 0.8 ms |
+| fan-in 8→1 QoS 1 | 83k msg/s | 108k msg/s |
+| fan-out 1→50 QoS 0 | 150k msg/s, p50 6.9 ms | 397k msg/s, p50 2.1 ms |
+| fan-out 1→50 QoS 1 | 141k msg/s | 236k msg/s |
+| file store 4→1 QoS 1 | 89k msg/s | 112k msg/s |
+| route 1→50, CPU per PUBLISH under the lock | 83–103 µs | 10–11 µs |
+| route 1→50 with 4 KB payloads | 1.7–2.0 ms | 10–23 µs |
+
+Three changes produced these gains:
+
+- Payloads are copied into packets as one block, not one octet at a time.
+- Subscribers that get the same PUBLISH share one encoding, and QoS 1/2
+  copies differ only in the packet identifier patched into them.
+- Each connection's writer sends everything queued for it with one flush,
+  where it used to flush after every packet.
+
+Most of the CPU time that remains is spent in system calls and in thread
+handoffs. These follow from the one-reader-and-one-writer-per-connection
+design.
+
+Limits to know about when running many connections:
+
+- **Memory per connection:** each connection has two threads. On ARM64,
+  SBCL's garbage collector zeroes the unused part of every thread's control
+  stack, so after the first collection each thread holds its whole stack
+  (2 MB by default) in memory. That is about 4 MB per connection. To cut it,
+  start SBCL with a smaller stack. With `--control-stack-size 256KB` the
+  benchmark measured 0.6 MB per connection, and the test suite passes. Hooks
+  that recurse deeply may need more.
+- **Descriptors on macOS:** SBCL on macOS waits on file descriptors with
+  `select(2)`, which fails for descriptors numbered 1024 and above. A broker
+  there serves about 1000 connections at most, whatever `ulimit -n` says.
+  Linux builds use `poll(2)` and have no such limit.
 
 ## Examples
 

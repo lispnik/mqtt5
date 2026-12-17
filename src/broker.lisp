@@ -67,9 +67,11 @@ broker lock, by connection threads, so they are words updated atomically."
                         (broker-counters ,broker))
                        ,n))
 
-(defstruct (local-subscription (:constructor make-local-subscription (filter function)))
-  "An in-process subscriber made by BROKER-SUBSCRIBE."
-  filter function)
+(defstruct (local-subscription (:constructor make-local-subscription
+                                  (filter function &optional no-local)))
+  "An in-process subscriber made by BROKER-SUBSCRIBE. NO-LOCAL, if set, is an
+origin whose messages it does not receive (a bridge's, see bridge.lisp)."
+  filter function no-local)
 
 (defstruct (session (:constructor make-session (client-id)))
   client-id
@@ -101,7 +103,8 @@ broker lock, by connection threads, so they are words updated atomically."
    (retained :initform (make-hash-table :test 'equal) :reader broker-retained)
    (connections :initform (make-hash-table :test 'eq) :reader broker-connections)
    (share-counters :initform (make-hash-table :test 'equal) :reader broker-share-counters)
-   (listeners :initform nil :accessor broker-listeners)
+   ;; LISTENER structures, in the order opened. Changed under the broker lock.
+   (listeners :initform nil :accessor broker-listener-list)
    (threads :initform nil :accessor broker-threads)
    (running :initform nil :accessor broker-running)
    ;; Configuration
@@ -110,6 +113,10 @@ broker lock, by connection threads, so they are words updated atomically."
    (retain-available :initarg :retain-available :reader broker-retain-available)
    (maximum-packet-size :initarg :maximum-packet-size :reader broker-maximum-packet-size)
    (topic-alias-maximum :initarg :topic-alias-maximum :reader broker-topic-alias-maximum)
+   (outbound-topic-aliases :initarg :outbound-topic-aliases
+                           :reader broker-outbound-topic-aliases)
+   (outbound-topic-alias-minimum-length :initarg :outbound-topic-alias-minimum-length
+                                        :reader broker-outbound-topic-alias-minimum-length)
    (server-keep-alive :initarg :server-keep-alive :reader broker-server-keep-alive)
    (maximum-session-expiry-interval :initarg :maximum-session-expiry-interval
                                     :reader broker-maximum-session-expiry-interval)
@@ -130,6 +137,10 @@ broker lock, by connection threads, so they are words updated atomically."
    (on-connect :initarg :on-connect :reader broker-on-connect)
    (on-disconnect :initarg :on-disconnect :reader broker-on-disconnect)
    (on-publish :initarg :on-publish :reader broker-on-publish)
+   ;; Server redirection (4.11): a Server Reference every new client is
+   ;; refused with, 0x9C (Use another server) or, if permanent, 0x9D.
+   (redirect :initarg :redirect :accessor broker-redirect)
+   (redirect-permanent :initarg :redirect-permanent :accessor broker-redirect-permanent)
    ;; Resource limits; NIL is unlimited.
    (max-connections :initarg :max-connections :reader broker-max-connections)
    (max-sessions :initarg :max-sessions :reader broker-max-sessions)
@@ -156,7 +167,9 @@ broker lock, by connection threads, so they are words updated atomically."
    (on-store-error :initarg :on-store-error :reader broker-on-store-error)
    (next-message-id :initform 0 :accessor broker-next-message-id)
    (next-delivery-id :initform 0 :accessor broker-next-delivery-id)
-   (stop-publishes-wills :initform t :accessor broker-stop-publishes-wills))
+   (stop-publishes-wills :initform t :accessor broker-stop-publishes-wills)
+   ;; Bridges to other brokers (bridge.lisp), started and stopped with the broker.
+   (bridges :initarg :bridges :accessor broker-bridge-list))
   (:default-initargs
    :listeners '((:port 1883))
    :receive-maximum 65535
@@ -164,6 +177,8 @@ broker lock, by connection threads, so they are words updated atomically."
    :retain-available t
    :maximum-packet-size 1048576
    :topic-alias-maximum 64
+   :outbound-topic-aliases t
+   :outbound-topic-alias-minimum-length 4
    :server-keep-alive nil
    :maximum-session-expiry-interval nil
    :wildcard-subscription-available t
@@ -180,6 +195,8 @@ broker lock, by connection threads, so they are words updated atomically."
    :on-connect nil
    :on-disconnect nil
    :on-publish nil
+   :redirect nil
+   :redirect-permanent nil
    :max-connections nil
    :max-sessions nil
    :max-subscriptions nil
@@ -190,11 +207,14 @@ broker lock, by connection threads, so they are words updated atomically."
    :write-timeout 30
    :sys-interval nil
    :store nil
-   :on-store-error nil))
+   :on-store-error nil
+   :bridges nil))
 
 (defun make-broker (&rest initargs &key listeners receive-maximum maximum-qos
                                         retain-available maximum-packet-size
                                         topic-alias-maximum server-keep-alive
+                                        outbound-topic-aliases
+                                        outbound-topic-alias-minimum-length
                                         maximum-session-expiry-interval
                                         wildcard-subscription-available
                                         subscription-identifiers-available
@@ -206,7 +226,7 @@ broker lock, by connection threads, so they are words updated atomically."
                                         max-subscriptions max-retained-messages
                                         max-topic-levels max-publish-rate
                                         max-pending-connections write-timeout sys-interval
-                                        store on-store-error)
+                                        store on-store-error redirect redirect-permanent bridges)
   "Create a broker. START-BROKER opens its listeners.
 
 LISTENERS   List of listener plists: (:port P [:host H] [:tls TLS-OPTIONS]
@@ -226,6 +246,14 @@ SHARED-SUBSCRIPTION-AVAILABLE, RESPONSE-INFORMATION
             Server capabilities reported in CONNACK and enforced.
             MAXIMUM-PACKET-SIZE defaults to 1 MiB; NIL accepts the protocol's
             maximum of 256 MiB.
+OUTBOUND-TOPIC-ALIASES  When true (the default), PUBLISH packets sent to a
+            client that advertised a Topic Alias Maximum use topic aliases:
+            the first PUBLISH on a topic assigns an alias, later ones send the
+            alias and an empty topic name. When all the client's aliases are
+            in use, the least recently used one is reassigned. Aliases belong
+            to one network connection and start afresh on each (3.3.2.3.4).
+OUTBOUND-TOPIC-ALIAS-MINIMUM-LENGTH  Topics shorter than this many characters
+            (default 4) are always sent in full: an alias takes 3 octets.
 MAX-QUEUED-MESSAGES  Per-session limit on QoS 1/2 messages waiting for
             delivery; newer messages are dropped beyond it.
 MAX-SEND-QUEUE  Per-connection limit on packets waiting to be written. A QoS 0
@@ -250,6 +278,15 @@ STORE       Where to keep state across restarts: a store from
 ON-STORE-ERROR  (lambda (condition)) when the store fails, for example when
             the disk fills. The broker then keeps running from memory but
             refuses QoS 1/2 PUBLISHes with 0x80 (Unspecified error).
+REDIRECT    A Server Reference (4.11), such as \"other.example.com:1883\":
+            every client that authenticates is refused with it and 0x9C (Use
+            another server), or 0x9D (Server moved) if REDIRECT-PERMANENT. Both
+            can be changed with SETF of BROKER-REDIRECT and
+            BROKER-REDIRECT-PERMANENT; BROKER-REDIRECT-CLIENTS moves the
+            clients already connected.
+BRIDGES     Bridges to other brokers: bridges from MAKE-BRIDGE, or lists of
+            MAKE-BRIDGE arguments. They connect when the broker starts and
+            disconnect when it stops; see MAKE-BRIDGE.
 
 Resource limits (NIL means unlimited). A client that would exceed one gets
 reason code 0x97 (Quota exceeded): in CONNACK, SUBACK, or PUBACK/PUBREC; a
@@ -269,9 +306,23 @@ BROKER-PUBLISH and BROKER-SUBSCRIBE are not limited.
 Hooks:
 AUTHENTICATE  (lambda (client-id username password)) -> T to accept, NIL to
             refuse with 0x86, or a reason code. PASSWORD is octets or NIL.
+            An optional second value is a plist of CONNACK properties (see
+            below).
 ENHANCED-AUTHENTICATE  (lambda (client-id method data state)) -> (values
-            status response-data new-state), STATUS one of :SUCCESS
-            :CONTINUE :FAIL (or a reason code). STATE starts as NIL.
+            status response-data new-state [connack-properties]), STATUS one
+            of :SUCCESS :CONTINUE :FAIL (or a reason code). STATE starts as
+            NIL. CONNACK-PROPERTIES applies to :SUCCESS and to a refusing
+            reason code.
+            CONNACK properties: :REASON-STRING and :USER-PROPERTIES on any
+            CONNACK; :SERVER-REFERENCE with 0x9C or 0x9D, to send the client
+            elsewhere (4.11); and on success :SERVER-KEEP-ALIVE,
+            :SESSION-EXPIRY-INTERVAL (still capped by
+            MAXIMUM-SESSION-EXPIRY-INTERVAL) and :RESPONSE-INFORMATION
+            (sent only if the client asked for it). Other properties, or a
+            code CONNACK cannot carry, refuse the client with 0x80. A client
+            that set Request Problem Information to 0 gets no reason string or
+            user properties. CONNECTION-CONNECT-PROPERTIES gives the CONNECT
+            packet's properties.
 AUTHORIZE-PUBLISH  (lambda (client-id username topic qos retain)) -> boolean.
 AUTHORIZE-SUBSCRIBE  (lambda (client-id username filter qos)) -> NIL to deny,
             T to grant, or a maximum QoS to grant.
@@ -285,6 +336,7 @@ notification hooks run outside the broker lock, on the connection's thread, so
 they may call the broker API; errors they signal are logged."
   (declare (ignore listeners receive-maximum maximum-qos retain-available
                    maximum-packet-size topic-alias-maximum server-keep-alive
+                   outbound-topic-aliases outbound-topic-alias-minimum-length
                    maximum-session-expiry-interval wildcard-subscription-available
                    subscription-identifiers-available shared-subscription-available
                    response-information max-queued-messages connect-timeout authenticate
@@ -292,8 +344,12 @@ they may call the broker API; errors they signal are logged."
                    max-send-queue on-connect on-disconnect on-publish max-connections
                    max-sessions max-subscriptions max-retained-messages max-topic-levels
                    max-publish-rate max-pending-connections write-timeout sys-interval
-                   store on-store-error))
-  (apply #'make-instance 'broker initargs))
+                   store on-store-error redirect-permanent))
+  (check-type redirect (or null string))
+  (let ((broker (apply #'make-instance 'broker initargs)))
+    (setf (broker-bridge-list broker) (mapcar #'ensure-bridge bridges))
+    (check-bridge-names (broker-bridge-list broker))
+    broker))
 
 (defmacro with-broker-lock ((broker) &body body)
   `(bt:with-recursive-lock-held ((broker-lock ,broker)) ,@body))
@@ -312,6 +368,10 @@ they may call the broker API; errors they signal are logged."
    (maximum-packet-size :initform nil :accessor conn-maximum-packet-size)
    (initial-session-expiry :initform 0 :accessor conn-initial-session-expiry)
    (inbound-aliases :initform (make-hash-table) :reader conn-inbound-aliases)
+   ;; The client's Topic Alias Maximum from CONNECT, and the outbound alias
+   ;; table, which only the writer thread touches.
+   (topic-alias-maximum :initform 0 :accessor conn-topic-alias-maximum)
+   (outbound-aliases :initform nil :accessor conn-outbound-aliases)
    (outbox :initform (make-mailbox) :reader conn-outbox)
    (writer-thread :initform nil :accessor conn-writer-thread)
    (reader-thread :initform nil :accessor conn-reader-thread)
@@ -331,7 +391,9 @@ they may call the broker API; errors they signal are logged."
    ;; Counted in the broker's PENDING-COUNT until CONNECT is accepted.
    (pending :initform t :accessor conn-pending)
    ;; When a requested close is forced if the writer has not finished it.
-   (close-deadline :initform nil :accessor conn-close-deadline)))
+   (close-deadline :initform nil :accessor conn-close-deadline)
+   ;; The CONNECT packet's properties.
+   (connect-properties :initform nil :accessor conn-connect-properties)))
 
 (defvar *connection* nil
   "While a broker hook runs, the connection of the client concerned.")
@@ -361,6 +423,11 @@ joined with commas."
 (defun connection-connected-at (connection)
   "When the client's CONNECT was accepted, as a universal time, or NIL."
   (conn-connected-at connection))
+
+(defun connection-connect-properties (connection)
+  "The properties of the client's CONNECT packet, as a plist: for example
+:REQUEST-RESPONSE-INFORMATION, :SESSION-EXPIRY-INTERVAL or :USER-PROPERTIES."
+  (conn-connect-properties connection))
 
 (defun call-hook (name fn &rest args)
   "Call a user hook, logging rather than propagating its errors."
@@ -395,11 +462,120 @@ rather than dropping the connection unexplained."
 (defun conn-send (conn packet-or-octets)
   "Queue PACKET-OR-OCTETS (or :CLOSE) for the connection's writer. With a
 store, the writer holds it until every record appended so far is durable: a
-packet never reports state that a crash could still lose."
+packet never reports state that a crash could still lose. A CONNACK or
+DISCONNECT loses what the client does not want (FIT-FOR-CLIENT)."
+  (when (typep packet-or-octets '(or connack-packet disconnect-packet))
+    (fit-for-client conn packet-or-octets))
   (let* ((store (broker-store (conn-broker conn)))
          (lsn (and store (store-pending-lsn store))))
     (mailbox-put (conn-outbox conn)
                  (if lsn (make-gated lsn packet-or-octets) packet-or-octets))))
+
+;;; Outbound topic aliases (3.3.2.3.4). An alias is per network connection,
+;;; so they are assigned by the connection's writer thread, in the order
+;;; packets go out; the table goes with the connection and a new connection
+;;; (even one resuming the session) starts with none (MQTT-3.3.2-7). The queued
+;;; packet is built for this send only and is never changed: the writer
+;;; encodes a copy that carries the alias.
+
+(defstruct (aliasable (:constructor make-aliasable (packet octets)))
+  "A PUBLISH queued for a client that accepts topic aliases, with its encoding
+in full."
+  packet octets)
+
+(defstruct (alias-node (:constructor make-alias-node (&optional topic alias)))
+  topic alias prev next)
+
+(defstruct (alias-table (:constructor %make-alias-table))
+  (maximum 0 :type (integer 0 65535))
+  (count 0 :type (integer 0 65535))
+  (by-topic (make-hash-table :test 'equal))
+  ;; Sentinel of a circular list, most recently used first.
+  (lru nil))
+
+(defun make-alias-table (maximum)
+  (let ((sentinel (make-alias-node)))
+    (setf (alias-node-prev sentinel) sentinel
+          (alias-node-next sentinel) sentinel)
+    (%make-alias-table :maximum maximum :lru sentinel)))
+
+(defun alias-node-unlink (node)
+  (setf (alias-node-next (alias-node-prev node)) (alias-node-next node)
+        (alias-node-prev (alias-node-next node)) (alias-node-prev node)))
+
+(defun alias-node-push (table node)
+  (let ((sentinel (alias-table-lru table)))
+    (setf (alias-node-prev node) sentinel
+          (alias-node-next node) (alias-node-next sentinel)
+          (alias-node-prev (alias-node-next sentinel)) node
+          (alias-node-next sentinel) node)))
+
+(defun alias-table-lookup (table topic)
+  "The alias TOPIC is mapped to, marking it most recently used, or NIL."
+  (let ((node (gethash topic (alias-table-by-topic table))))
+    (when node
+      (alias-node-unlink node)
+      (alias-node-push table node)
+      (alias-node-alias node))))
+
+(defun alias-table-next-alias (table)
+  "The alias a new topic would get: an unused one while there are any, else
+the least recently used one."
+  (if (< (alias-table-count table) (alias-table-maximum table))
+      (1+ (alias-table-count table))
+      (alias-node-alias (alias-node-prev (alias-table-lru table)))))
+
+(defun alias-table-assign (table topic alias)
+  "Map TOPIC to ALIAS, the value ALIAS-TABLE-NEXT-ALIAS returned."
+  (if (< (alias-table-count table) (alias-table-maximum table))
+      (incf (alias-table-count table))
+      (let ((victim (alias-node-prev (alias-table-lru table))))
+        (alias-node-unlink victim)
+        (remhash (alias-node-topic victim) (alias-table-by-topic table))))
+  (let ((node (make-alias-node topic alias)))
+    (setf (gethash topic (alias-table-by-topic table)) node)
+    (alias-node-push table node)))
+
+(defun publish-with-alias (packet topic alias)
+  (make-instance 'publish-packet
+                 :topic topic
+                 :payload (packet-payload packet)
+                 :qos (packet-qos packet)
+                 :retain (packet-retain packet)
+                 :dup (packet-dup packet)
+                 :id (packet-id packet)
+                 :properties (list* :topic-alias alias (packet-properties packet))))
+
+(defun aliased-octets (conn item)
+  "Encode ITEM for CONN, using a topic alias where the client accepts them.
+Writer thread only."
+  (let* ((packet (aliasable-packet item))
+         (topic (packet-topic packet))
+         (table (or (conn-outbound-aliases conn)
+                    (setf (conn-outbound-aliases conn)
+                          (make-alias-table (conn-topic-alias-maximum conn)))))
+         (known (alias-table-lookup table topic)))
+    (if known
+        ;; Alias alone, empty topic: always smaller than the full packet.
+        (encode-packet (publish-with-alias packet "" known))
+        ;; Assigning an alias adds 3 octets, which could take a packet that
+        ;; just fit past the client's maximum packet size (3.1.2.11.4); then
+        ;; send it in full and leave the table as it was.
+        (let* ((alias (alias-table-next-alias table))
+               (octets (encode-packet (publish-with-alias packet topic alias)))
+               (limit (conn-maximum-packet-size conn)))
+          (if (and limit (> (length octets) limit))
+              (aliasable-octets item)
+              (progn (alias-table-assign table topic alias)
+                     octets))))))
+
+(defun use-outbound-alias-p (conn topic)
+  "True if a PUBLISH on TOPIC to CONN should go through the alias table. A
+client that sent no Topic Alias Maximum, or 0, gets none (MQTT-3.1.2-27)."
+  (let ((broker (conn-broker conn)))
+    (and (plusp (conn-topic-alias-maximum conn))
+         (broker-outbound-topic-aliases broker)
+         (>= (length topic) (broker-outbound-topic-alias-minimum-length broker)))))
 
 (defparameter +close-grace+ 2
   "Seconds a connection being closed has to flush its queue. Its writer may be
@@ -421,30 +597,66 @@ connection down.")
     (setf (conn-pending conn) nil)
     (decf (broker-pending-count broker))))
 
+(defun write-batch (conn items)
+  "Write ITEMS, taken from the outbox in order, flushing as few times as
+possible. Returns :CLOSE after a :CLOSE item, NIL if the connection must end
+(a failed write or store), else T."
+  (let* ((broker (conn-broker conn))
+         (tr (conn-transport conn))
+         (out '())                      ; octets to write, newest first
+         (durable 0))                   ; LSN known durable in this batch
+    (flet ((send ()
+             (when out
+               (let ((list (nreverse out)))
+                 (setf out '())
+                 (transport-send-octets-list tr list)
+                 (count-stat broker packets-sent (length list))
+                 (count-stat broker bytes-sent (reduce #'+ list :key #'length))))))
+      (handler-case
+          (loop for (item . rest) on items
+                do (when (gated-p item)
+                     (when (> (gated-lsn item) durable)
+                       ;; What is ready goes out first. Then one wait covers
+                       ;; every gated item in the batch: the store commits
+                       ;; them together.
+                       (send)
+                       (let ((lsn (loop for i in (cons item rest)
+                                        when (gated-p i) maximize (gated-lsn i))))
+                         ;; If the store failed the state behind this packet
+                         ;; may be lost: end the connection rather than
+                         ;; acknowledge it.
+                         (unless (store-wait (broker-store broker) lsn)
+                           (return-from write-batch nil))
+                         (setf durable lsn)))
+                     (setf item (gated-item item)))
+                   (when (eq item :close)
+                     (send)
+                     (return-from write-batch :close))
+                   (push (etypecase item
+                           (packet (encode-packet item))
+                           (aliasable (aliased-octets conn item))
+                           (vector item))
+                         out)
+                finally (send))
+        (error () (return-from write-batch nil))))
+    t))
+
 (defun writer-loop (conn)
-  (let ((tr (conn-transport conn)))
+  (let ((tr (conn-transport conn))
+        (outbox (conn-outbox conn)))
     (loop
-      (let ((item (mailbox-get (conn-outbox conn))))
-        (when (gated-p item)
-          ;; If the store failed the state behind this packet may be lost:
-          ;; end the connection rather than acknowledge it.
-          (unless (store-wait (broker-store (conn-broker conn)) (gated-lsn item))
-            (return))
-          (setf item (gated-item item)))
-        (when (eq item :close)
-          ;; Over WebSocket, send a Close frame and let the reader wait for
-          ;; the client's answer, so the client sees a clean close rather
-          ;; than a dropped connection (RFC 6455 7.1.1). The close deadline
-          ;; bounds the wait.
-          (transport-begin-close tr)
-          (return-from writer-loop))
-        (handler-case
-            (let ((octets (if (typep item 'packet) (encode-packet item) item)))
-              (transport-send-octets tr octets)
-              (let ((broker (conn-broker conn)))
-                (count-stat broker packets-sent)
-                (count-stat broker bytes-sent (length octets))))
-          (error () (return)))))
+      ;; Everything queued goes out together: under load, many packets
+      ;; share one flush (one system call) instead of one each.
+      (let ((items (cons (mailbox-get outbox) (mailbox-drain outbox))))
+        (case (write-batch conn items)
+          (:close
+           ;; Over WebSocket, send a Close frame and let the reader wait for
+           ;; the client's answer, so the client sees a clean close rather
+           ;; than a dropped connection (RFC 6455 7.1.1). The close deadline
+           ;; bounds the wait.
+           (transport-begin-close tr)
+           (return-from writer-loop))
+          ((nil) (return)))))
     (transport-shutdown tr)))
 
 ;;; ------------------------------------------------------------------
@@ -458,14 +670,15 @@ connection down.")
   (let ((r (remaining-expiry stored)))
     (and r (<= r 0))))
 
-(defun build-outgoing-publish (delivery &key dup)
+(defun build-outgoing-publish (delivery &key dup
+                                         (remaining (remaining-expiry
+                                                     (delivery-stored delivery))))
   (let* ((stored (delivery-stored delivery))
          (msg (stored-message-message stored))
          (props (loop for (k v) on (message-properties msg) by #'cddr
                       when (member k '(:payload-format-indicator :content-type
                                        :response-topic :correlation-data :user-properties))
-                        append (list k v)))
-         (remaining (remaining-expiry stored)))
+                        append (list k v))))
     (when remaining
       (setf props (list* :message-expiry-interval (max remaining 1) props)))
     (when (delivery-sub-ids delivery)
@@ -479,10 +692,69 @@ connection down.")
                    :id (delivery-packet-id delivery)
                    :properties props)))
 
+;;; Encoding once per message. ROUTE-MESSAGE binds *PUBLISH-ENCODINGS*, and
+;;; subscribers that get the same packet share one encoding: QoS 0 copies are
+;;; the same octet vector (writers only read it), and QoS 1/2 copies are that
+;;; vector copied with their own packet identifier patched in. What differs
+;;; between the copies -- the message, QoS, retain flag, subscription
+;;; identifiers and remaining expiry -- is the key; a PUBLISH with anything
+;;; else specific to the connection must not be shared.
+
+(defvar *publish-encodings* nil
+  "While ROUTE-MESSAGE runs, a cell holding a short list of (key . octets).")
+
+(defconstant +publish-encodings-kept+ 8
+  "Encodings *PUBLISH-ENCODINGS* keeps. Subscribers whose subscription
+identifiers all differ share nothing; a short list keeps them cheap.")
+
+(defun publish-packet-id-offset (octets)
+  "Where the packet identifier is in an encoded QoS 1/2 PUBLISH: after the
+fixed header and the topic name (3.3.2)."
+  (let* ((header (1+ (loop for i from 1
+                           while (logbitp 7 (aref octets i))
+                           finally (return i))))
+         (topic-length (logior (ash (aref octets header) 8) (aref octets (1+ header)))))
+    (+ header 2 topic-length)))
+
+(defun shared-publish-octets (delivery)
+  "DELIVERY's PUBLISH, encoded once for every subscriber that gets the same
+packet (see *PUBLISH-ENCODINGS*)."
+  (let* ((cell *publish-encodings*)
+         (stored (delivery-stored delivery))
+         (qos (delivery-qos delivery))
+         (retain (and (delivery-retain delivery) t))
+         (ids (delivery-sub-ids delivery))
+         (remaining (remaining-expiry stored))
+         (entry (find-if (lambda (e)
+                           (destructuring-bind (s q r i x) (car e)
+                             (and (eq s stored) (eql q qos) (eq r retain)
+                                  (equal i ids) (eql x remaining))))
+                         (car cell)))
+         (octets (if entry
+                     (cdr entry)
+                     (let ((octets (encode-packet
+                                    (build-outgoing-publish delivery :remaining remaining))))
+                       (push (cons (list stored qos retain ids remaining) octets) (car cell))
+                       (when (> (length (car cell)) +publish-encodings-kept+)
+                         (setf (car cell) (subseq (car cell) 0 +publish-encodings-kept+)))
+                       octets))))
+    (if (zerop qos)
+        octets
+        (let ((copy (copy-seq octets))
+              (offset (publish-packet-id-offset octets))
+              (id (delivery-packet-id delivery)))
+          (setf (aref copy offset) (ldb (byte 8 8) id)
+                (aref copy (1+ offset)) (ldb (byte 8 0) id))
+          copy))))
+
 (defun send-delivery (conn delivery &key dup)
   "Encode and queue DELIVERY. Returns NIL if the packet exceeds the client's
-maximum packet size, in which case it is discarded (3.1.2.11.4)."
-  (let* ((octets (encode-packet (build-outgoing-publish delivery :dup dup)))
+maximum packet size, in which case it is discarded (3.1.2.11.4). The size is
+that of the packet in full: a topic alias, applied later by the writer, never
+makes it larger than that."
+  (let* ((octets (if (and *publish-encodings* (not dup))
+                     (shared-publish-octets delivery)
+                     (encode-packet (build-outgoing-publish delivery :dup dup))))
          (limit (conn-maximum-packet-size conn)))
     (if (and limit (> (length octets) limit))
         (progn
@@ -490,7 +762,16 @@ maximum packet size, in which case it is discarded (3.1.2.11.4)."
                      (length octets) (conn-client-id conn) limit)
           (count-stat (conn-broker conn) messages-dropped)
           nil)
-        (progn (conn-send conn octets)
+        (progn (conn-send conn (if (use-outbound-alias-p
+                                    conn (message-topic
+                                          (stored-message-message (delivery-stored delivery))))
+                                   ;; The writer re-encodes it with an alias,
+                                   ;; outside the broker lock; OCTETS (perhaps
+                                   ;; shared) is the fallback and is never
+                                   ;; changed.
+                                   (make-aliasable (build-outgoing-publish delivery :dup dup)
+                                                   octets)
+                                   octets))
                (count-stat (conn-broker conn) messages-sent)
                t))))
 
@@ -571,19 +852,27 @@ maximum allows."
 subscriptions it went to. Broker lock held."
   (let ((topic (message-topic (stored-message-message stored)))
         (origin (stored-message-origin stored))
-        (count 0))
-    (multiple-value-bind (plain shared) (trie-match (broker-trie broker) topic)
-      (let ((per-client (make-hash-table :test 'equal)))
-        (loop for (cid . entry) in plain
-              do (unless (and (subscription-no-local (sub-entry-subscription entry))
-                              (equal cid origin))
-                   (push entry (gethash cid per-client))))
-        (maphash (lambda (cid entries)
-                   (let ((session (gethash cid (broker-sessions broker))))
-                     (when session
-                       (incf count)
-                       (deliver-to-session broker session stored entries))))
-                 per-client))
+        (count 0)
+        (*publish-encodings* (list '())))
+    (multiple-value-bind (plain shared plain-nodes) (trie-match (broker-trie broker) topic)
+      (flet ((deliver (cid entries)
+               (let ((session (gethash cid (broker-sessions broker))))
+                 (when session
+                   (incf count)
+                   (deliver-to-session broker session stored entries))))
+             (wanted-p (cid entry)
+               (not (and (subscription-no-local (sub-entry-subscription entry))
+                         (equal cid origin)))))
+        (if (<= plain-nodes 1)
+            ;; From one trie node, so one entry per client: nothing to merge.
+            (loop for (cid . entry) in plain
+                  do (when (wanted-p cid entry)
+                       (deliver cid (list entry))))
+            (let ((per-client (make-hash-table :test 'equal)))
+              (loop for (cid . entry) in plain
+                    do (when (wanted-p cid entry)
+                         (push entry (gethash cid per-client))))
+              (maphash #'deliver per-client))))
       (loop for ((name . node) . group) in shared
             do (let ((cid (choose-shared-member broker (list name node) group)))
                  (when cid
@@ -594,7 +883,8 @@ subscriptions it went to. Broker lock held."
                                            (list (gethash cid group)))))))))
     ;; In-process subscribers, called on the broker's local delivery thread.
     (dolist (ls (broker-local-subscriptions broker))
-      (when (topic-matches-p (local-subscription-filter ls) topic)
+      (when (and (topic-matches-p (local-subscription-filter ls) topic)
+                 (not (and origin (equal origin (local-subscription-no-local ls)))))
         (incf count)
         (mailbox-put (broker-local-mailbox broker)
                      (cons ls (stored-message-message stored)))))
@@ -704,29 +994,128 @@ that leaves wills."
 ;;; CONNECT
 
 (defun refuse (conn reason-code &optional reason-string)
+  (refuse-with conn reason-code (when reason-string (list :reason-string reason-string))))
+
+(defun problem-information-allowed-p (conn)
+  "False if the client set Request Problem Information to 0. The spec lets a
+server still send a Reason String and User Properties in CONNACK and DISCONNECT
+(MQTT-3.1.2-29), but the client said it does not want them, so we leave them
+out."
+  (not (eql 0 (getf (conn-connect-properties conn) :request-problem-information))))
+
+(defun fit-for-client (conn packet)
+  "Leave out of PACKET (a CONNACK or DISCONNECT) what the client does not
+want: the Reason String and User Properties if it asked for no problem
+information, and otherwise the Reason String, then the User Properties, if the
+packet would exceed the client's Maximum Packet Size (MQTT-3.2.2-19,
+MQTT-3.2.2-20, MQTT-3.14.2-3, MQTT-3.14.2-4). Returns PACKET."
+  (let ((max (getf (conn-connect-properties conn) :maximum-packet-size)))
+    (flet ((drop (key)
+             (setf (packet-properties packet) (plist-remove (packet-properties packet) key))))
+      (unless (problem-information-allowed-p conn)
+        (drop :reason-string)
+        (drop :user-properties))
+      (when max
+        (dolist (key '(:reason-string :user-properties))
+          (when (> (length (encode-packet packet)) max)
+            (drop key))))))
+  packet)
+
+(defun refuse-with (conn reason-code properties)
+  "Refuse the CONNECT with a CONNACK carrying REASON-CODE and PROPERTIES, then
+end the connection."
   (let ((broker (conn-broker conn)))
     (count-stat broker connects-refused)
     (when (= reason-code #x97) (count-stat broker quota-refusals)))
-  (conn-send conn (make-instance 'connack-packet
-                                 :reason-code reason-code
-                                 :properties (when reason-string
-                                               (list :reason-string reason-string))))
+  (conn-send conn (make-instance 'connack-packet :reason-code reason-code
+                                                 :properties properties))
   (error 'end-connection :reason-code reason-code))
+
+(defun redirect-code-p (code)
+  "0x9C (Use another server) and 0x9D (Server moved), the reason codes that
+send a client to the server a Server Reference names (4.11)."
+  (member code '(#x9C #x9D)))
+
+(defun check-hook-connack-properties (properties reason-code)
+  "Check the CONNACK PROPERTIES an authentication hook returned with
+REASON-CODE, and return them. Hooks may add a Reason String and User
+Properties to any CONNACK, a Server Reference to a 0x9C or 0x9D refusal (4.11),
+and to a successful CONNACK a Server Keep Alive (3.2.2.3.14), Session Expiry
+Interval (3.2.2.3.2) or Response Information (3.2.2.3.15). The broker sets the
+rest itself: the Assigned Client Identifier, the capabilities it enforces, and
+the authentication properties."
+  (flet ((bad (control &rest args)
+           (error 'mqtt-error
+                  :message (format nil "CONNACK properties from a hook: ~?" control args))))
+    (unless (and (listp properties) (evenp (length properties)))
+      (bad "not a property list: ~s" properties))
+    (loop for (key value) on properties by #'cddr
+          do (case key
+               ((:reason-string :response-information :server-reference)
+                (unless (stringp value) (bad "~s is not a string: ~s" key value)))
+               (:user-properties
+                (unless (and (listp value)
+                             (every (lambda (pair)
+                                      (and (consp pair) (stringp (car pair))
+                                           (stringp (cdr pair))))
+                                    value))
+                  (bad "~s is not a list of (name . value) strings: ~s" key value)))
+               (:server-keep-alive
+                (unless (typep value '(integer 0 65535)) (bad "bad ~s: ~s" key value)))
+               (:session-expiry-interval
+                (unless (typep value '(integer 0 #xFFFFFFFF)) (bad "bad ~s: ~s" key value)))
+               (t (bad "~s may not be set by a hook" key)))
+             (when (and (reason-code-error-p reason-code)
+                        (member key '(:response-information :server-keep-alive
+                                      :session-expiry-interval)))
+               (bad "~s on a refusal" key))
+             (when (and (eq key :server-reference) (not (redirect-code-p reason-code)))
+               ;; The Server Reference goes with 0x9C or 0x9D (4.11).
+               (bad ":server-reference with reason code 0x~2,'0x" reason-code)))
+    ;; Anything left that cannot be encoded, such as a string over 65535
+    ;; bytes or one with U+0000 (1.5.4).
+    (handler-case (encode-packet (make-instance 'connack-packet :reason-code reason-code
+                                                                :properties properties))
+      (error (e) (bad "~a" e)))
+    properties))
+
+(defun hook-refusal (conn reason-code properties)
+  "Refuse with REASON-CODE and PROPERTIES from an authentication hook. A code
+CONNACK cannot carry (3.2.2.2) or bad properties are the hook's error and get
+0x80 (Unspecified error)."
+  (unless (valid-reason-code-p reason-code :connack)
+    (log-event :error "broker authentication hook: 0x~2,'0x is not a CONNACK reason code"
+               reason-code)
+    (refuse conn #x80))
+  (refuse-with conn reason-code
+               (handler-case (check-hook-connack-properties properties reason-code)
+                 ;; Also a type error, from a dotted list.
+                 (error (e)
+                   (log-event :error "broker authentication hook: ~a" e)
+                   (refuse conn #x80)))))
+
+(defun hook-acceptance (conn properties)
+  "PROPERTIES from an authentication hook that accepted the client, checked.
+Bad properties refuse the client with 0x80 (Unspecified error)."
+  (handler-case (check-hook-connack-properties properties #x00)
+    (error (e)
+      (log-event :error "broker authentication hook: ~a" e)
+      (refuse conn #x80))))
 
 (defun run-enhanced-auth (conn client-id method data)
   "Drive an enhanced authentication exchange during CONNECT. Returns the
-response data for the CONNACK."
+response data for the CONNACK and the hook's CONNACK properties."
   (let ((fn (broker-enhanced-authenticate (conn-broker conn)))
         (state nil))
     (unless fn (refuse conn #x8C))
     (loop
-      (multiple-value-bind (status out new-state)
+      (multiple-value-bind (status out new-state connack-properties)
           (call-policy-hook :enhanced-authenticate fn client-id method data state)
         (setf state new-state)
         (case status
           (:success
            (setf (conn-auth-state conn) state)
-           (return out))
+           (return (values out (hook-acceptance conn connack-properties))))
           (:error (refuse conn #x80))
           (:continue
            (conn-send conn (make-instance 'auth-packet
@@ -742,7 +1131,9 @@ response data for the CONNACK."
                           (equal (getf (packet-properties p) :authentication-method) method))
                (refuse conn #x82))
              (setf data (getf (packet-properties p) :authentication-data))))
-          (t (refuse conn (if (integerp status) status #x87))))))))
+          (t (if (and (integerp status) (reason-code-error-p status))
+                 (hook-refusal conn status connack-properties)
+                 (refuse conn #x87))))))))
 
 (defun will-from-connect (p)
   (when (connect-will-topic p)
@@ -785,25 +1176,36 @@ allows short bursts."
          (client-id (connect-client-id p))
          (assigned nil)
          (method (getf props :authentication-method))
-         (auth-out nil))
+         (auth-out nil)
+         ;; CONNACK properties from the authentication hook.
+         (extra nil))
     (when (zerop (length client-id))
       (setf client-id (format nil "auto-~a" (random-hex 16))
             assigned t))
     (setf (conn-client-id conn) client-id
-          (conn-username conn) (connect-username p))
+          (conn-username conn) (connect-username p)
+          (conn-connect-properties conn) props)
     ;; Authentication
     (if method
         (progn
           (setf (conn-auth-method conn) method)
-          (setf auth-out (run-enhanced-auth conn client-id method
-                                            (getf props :authentication-data))))
+          (multiple-value-setq (auth-out extra)
+            (run-enhanced-auth conn client-id method (getf props :authentication-data))))
         (let ((fn (broker-authenticate broker)))
           (when fn
-            (let ((r (call-policy-hook :authenticate fn client-id (connect-username p)
-                                       (connect-password p))))
+            (multiple-value-bind (r connack-properties)
+                (call-policy-hook :authenticate fn client-id (connect-username p)
+                                  (connect-password p))
               (cond ((eq r :error) (refuse conn #x80))
-                    ((integerp r) (when (reason-code-error-p r) (refuse conn r)))
-                    ((not r) (refuse conn #x86)))))))
+                    ((not r) (hook-refusal conn #x86 connack-properties))
+                    ((reason-code-error-p r) (hook-refusal conn r connack-properties))
+                    (t (setf extra (hook-acceptance conn connack-properties))))))))
+    ;; Server redirection (4.11), after authentication so that only clients
+    ;; this broker accepts learn where to go.
+    (let ((reference (broker-redirect broker)))
+      (when reference
+        (refuse-with conn (if (broker-redirect-permanent broker) #x9D #x9C)
+                     (list :server-reference reference))))
     ;; Will
     (when (connect-will-topic p)
       (unless (valid-topic-name-p (connect-will-topic p)) (refuse conn #x90))
@@ -821,13 +1223,18 @@ allows short bursts."
     ;; Negotiated parameters
     (let* ((requested-expiry (getf props :session-expiry-interval 0))
            (max-expiry (broker-maximum-session-expiry-interval broker))
-           (expiry (if max-expiry (min requested-expiry max-expiry) requested-expiry))
-           (server-ka (broker-server-keep-alive broker))
-           (keep-alive (or server-ka (connect-keep-alive p))))
+           (capped-expiry (if max-expiry (min requested-expiry max-expiry) requested-expiry))
+           (expiry (let ((e (getf extra :session-expiry-interval capped-expiry)))
+                     (if max-expiry (min e max-expiry) e)))
+           (server-ka (getf extra :server-keep-alive (broker-server-keep-alive broker)))
+           (keep-alive (or server-ka (connect-keep-alive p)))
+           (response-information (getf extra :response-information
+                                       (broker-response-information broker))))
       (setf (conn-receive-maximum conn) (getf props :receive-maximum 65535)
+            (conn-topic-alias-maximum conn) (getf props :topic-alias-maximum 0)
             (conn-maximum-packet-size conn) (getf props :maximum-packet-size)
             (conn-keep-alive conn) keep-alive
-            (conn-initial-session-expiry conn) expiry)
+            (conn-initial-session-expiry conn) capped-expiry)
       (multiple-value-bind (will will-delay) (will-from-connect p)
         (with-broker-lock (broker)
           (let* ((existing (gethash client-id (broker-sessions broker)))
@@ -901,13 +1308,17 @@ allows short bursts."
                            (list :server-keep-alive server-ka))
                          (when (/= expiry requested-expiry)
                            (list :session-expiry-interval expiry))
+                         ;; Only if requested (MQTT-3.1.2-28).
                          (when (and (eql 1 (getf props :request-response-information))
-                                    (broker-response-information broker))
-                           (list :response-information (broker-response-information broker)))
+                                    response-information)
+                           (list :response-information response-information))
                          (when method
                            (list* :authentication-method method
                                   (when auth-out
-                                    (list :authentication-data (payload-octets auth-out))))))))
+                                    (list :authentication-data (payload-octets auth-out)))))
+                         (loop for (key value) on extra by #'cddr
+                               when (member key '(:reason-string :user-properties))
+                                 append (list key value)))))
             (log-event :info "client ~a connected from ~a (session present: ~a)"
                        client-id (transport-peer (conn-transport conn)) present)
             (when present
@@ -1356,11 +1767,44 @@ are already; then return NIL, logging at most once a second."
             nil)
           (progn (incf (broker-pending-count broker)) t)))))
 
-(defun accept-loop (broker listener tls spec)
-  (loop while (broker-running broker)
+(defstruct (listener (:constructor %make-listener
+                         (socket spec host %tls
+                          &aux (port (listener-socket-port socket))))
+                     (:copier nil))
+  "A broker listener: its socket, the plist it was made from, and its current
+TLS-OPTIONS (NIL for plain TCP)."
+  (socket nil :read-only t)
+  (spec nil :read-only t)
+  (host nil :read-only t)
+  (port nil :read-only t)               ; the local port, kept after closing
+  ;; Replaced by RELOAD-LISTENER-TLS; read with LISTENER-TLS.
+  (%tls nil)
+  (lock (bt:make-lock "mqtt5 listener") :read-only t)
+  (open t)
+  (thread nil))
+
+(defmethod print-object ((l listener) stream)
+  (print-unreadable-object (l stream :type t :identity t)
+    (format stream "~a:~a~:[~; TLS~]~:[~; WebSocket~]~:[ closed~;~]"
+            (listener-host l) (listener-port l) (listener-%tls l)
+            (getf (listener-spec l) :websocket) (listener-open l))))
+
+(defun listener-tls (listener)
+  "The TLS-OPTIONS new connections to LISTENER are handshaken with, or NIL for a
+plain TCP listener."
+  (bt:with-lock-held ((listener-lock listener))
+    (listener-%tls listener)))
+
+(defun accept-loop (broker listener)
+  (loop with socket = (listener-socket listener)
+        while (and (broker-running broker) (listener-open listener))
         do (handler-case
-               (when (usocket:wait-for-input listener :timeout 0.25 :ready-only t)
-                 (let ((sock (usocket:socket-accept listener :element-type 'octet)))
+               (when (usocket:wait-for-input socket :timeout 0.25 :ready-only t)
+                 (let ((sock (usocket:socket-accept socket :element-type 'octet))
+                       ;; Read per connection: RELOAD-LISTENER-TLS may have
+                       ;; replaced it.
+                       (tls (listener-tls listener))
+                       (spec (listener-spec listener)))
                    (when sock
                      (count-stat broker connections-accepted)
                      (if (reserve-pending broker)
@@ -1376,9 +1820,46 @@ are already; then return NIL, logging at most once a second."
                          (progn (count-stat broker connections-rejected)
                                 (ignore-errors (usocket:socket-close sock)))))))
              (error (e)
-               (when (broker-running broker)
+               (when (and (broker-running broker) (listener-open listener))
                  (log-event :warn "accept failed: ~a" e)
                  (sleep 0.1))))))
+
+(defun open-broker-listener (broker spec)
+  "Open a listener from SPEC, a listener plist, start accepting on it and add
+it to the broker's listeners. Its TLS files are loaded and checked before the
+socket is opened. Signals an error, leaving nothing open, if the broker is not
+running or the listener cannot be opened."
+  (destructuring-bind (&key (host "0.0.0.0") (port 1883) tls websocket allowed-origins
+                         trust-proxy)
+      spec
+    (declare (ignore allowed-origins trust-proxy))  ; read by SERVE-CONNECTION
+    (let* ((tls (and tls (prepare-server-tls tls)))
+           (listener (%make-listener (open-listener host port) spec host tls))
+           (added nil))
+      (unwind-protect
+           (progn
+             (setf (listener-thread listener)
+                   (spawn (format nil "mqtt5 broker accept ~d" (listener-port listener))
+                          (lambda () (accept-loop broker listener))))
+             (with-broker-lock (broker)
+               (unless (broker-running broker)
+                 (error 'mqtt-error :message "broker is not running"))
+               (setf (broker-listener-list broker)
+                     (append (broker-listener-list broker) (list listener))
+                     added t))
+             (log-event :info "listening on ~a:~d~:[~; (TLS)~]~:[~; (WebSocket)~]"
+                        host (listener-port listener) tls websocket)
+             listener)
+        (unless added
+          (close-broker-listener listener))))))
+
+(defun close-broker-listener (listener)
+  "Stop LISTENER's accept thread and close its socket. Connections it accepted
+are not affected. Must not be called with the broker lock held: the accept
+thread takes it."
+  (setf (listener-open listener) nil)
+  (join-quietly (listener-thread listener))
+  (ignore-errors (usocket:socket-close (listener-socket listener))))
 
 (defun housekeeping-loop (broker)
   (with-broker-lock (broker)
@@ -1464,24 +1945,12 @@ broker with a store first loads its state from it."
                           (declare (ignore e))
                           (ignore-errors (stop-broker broker)))))
     (dolist (spec (broker-listener-specs broker))
-      (destructuring-bind (&key (host "0.0.0.0") (port 1883) tls websocket allowed-origins
-                             trust-proxy)
-          spec
-        (declare (ignore allowed-origins trust-proxy))  ; read by SERVE-CONNECTION
-        (let* ((tls (and tls (ensure-tls-options tls)))
-               (listener (open-listener host port)))
-          (when tls (find-tls-backend (tls-options-backend tls)))
-          (push (list listener spec) (broker-listeners broker))
-          (push (spawn (format nil "mqtt5 broker accept ~d" (listener-port listener))
-                       (lambda () (accept-loop broker listener tls spec)))
-                (broker-threads broker))
-          (log-event :info "listening on ~a:~d~:[~; (TLS)~]~:[~; (WebSocket)~]"
-                     host (listener-port listener) tls websocket))))
-    (setf (broker-listeners broker) (nreverse (broker-listeners broker)))
+      (open-broker-listener broker spec))
     (push (spawn "mqtt5 broker housekeeping" (lambda () (housekeeping-loop broker)))
           (broker-threads broker))
     (push (spawn "mqtt5 broker local delivery" (lambda () (local-delivery-loop broker)))
-          (broker-threads broker)))
+          (broker-threads broker))
+    (start-bridges broker))
   broker)
 
 (defun local-delivery-loop (broker)
@@ -1502,6 +1971,8 @@ listeners. With PUBLISH-WILLS true the wills of the clients connected are
 published now; the default for a broker with a store is to keep them, as a
 crash would, so they are published after a restart unless the clients
 reconnect within their will delay."
+  ;; Bridges first, outside the broker lock: their threads take it.
+  (stop-bridges broker)
   (let ((conns '()))
     (with-broker-lock (broker)
       (setf (broker-running broker) nil
@@ -1515,9 +1986,9 @@ reconnect within their will delay."
       (cv-broadcast (broker-cv broker)))
     (mapc #'join-quietly (broker-threads broker))
     (setf (broker-threads broker) nil)
-    (dolist (l (broker-listeners broker))
-      (ignore-errors (usocket:socket-close (first l))))
-    (setf (broker-listeners broker) nil)
+    (mapc #'close-broker-listener
+          (with-broker-lock (broker)
+            (shiftf (broker-listener-list broker) nil)))
     ;; Give connections a moment to flush their DISCONNECT, then force.
     (let ((deadline (+ (now) timeout)))
       (loop while (and (< (now) deadline)
@@ -1543,7 +2014,68 @@ reconnect within their will delay."
 
 (defun broker-listener-port (broker &optional (index 0))
   "The local port of the INDEXth listener (useful with port 0)."
-  (listener-port (first (nth index (broker-listeners broker)))))
+  (listener-port (nth index (broker-listeners broker))))
+
+;;; Listeners at run time
+
+(defun broker-listeners (broker)
+  "The broker's open listeners, in the order they were opened: those of
+MAKE-BROKER's :LISTENERS, then those ADD-BROKER-LISTENER added."
+  (with-broker-lock (broker)
+    (copy-list (broker-listener-list broker))))
+
+(defun find-broker-listener (broker listener)
+  "The open listener LISTENER designates: a LISTENER, or a local port number.
+Signals an error if there is none."
+  (or (with-broker-lock (broker)
+        (find-if (lambda (l)
+                   (if (integerp listener)
+                       (eql listener (listener-port l))
+                       (eq listener l)))
+                 (broker-listener-list broker)))
+      (error 'mqtt-error :message (format nil "no open listener ~a" listener))))
+
+(defun add-broker-listener (broker &rest spec &key host port tls websocket allowed-origins
+                                                   trust-proxy)
+  "Open another listener on a running broker and return it. The arguments are
+those of a listener plist in MAKE-BROKER's :LISTENERS. A TLS listener's
+certificate, key and CA files are loaded and checked first; if they are
+unusable, or the port cannot be bound, this signals an error and opens
+nothing. Listeners added at run time are not reopened by a later START-BROKER."
+  (declare (ignore host port tls websocket allowed-origins trust-proxy))
+  (unless (broker-running broker)
+    (error 'mqtt-error :message "broker is not running"))
+  (open-broker-listener broker spec))
+
+(defun remove-broker-listener (broker listener)
+  "Stop accepting connections on LISTENER (a LISTENER or its local port) and
+close its socket. Connections it already accepted continue: close them with
+BROKER-DISCONNECT-CLIENT if they should end too. Returns the listener."
+  (let ((l (find-broker-listener broker listener)))
+    (with-broker-lock (broker)
+      (setf (broker-listener-list broker) (remove l (broker-listener-list broker))))
+    (close-broker-listener l)
+    (log-event :info "stopped listening on ~a:~d" (listener-host l) (listener-port l))
+    l))
+
+(defun reload-listener-tls (broker listener &optional tls)
+  "Replace the TLS settings of LISTENER (a LISTENER or its local port) for
+connections accepted from now on; connections already established, and
+handshakes already under way, keep the settings they started with. TLS is T, a
+TLS-OPTIONS or a plist of MAKE-TLS-OPTIONS arguments; NIL reads the current
+settings' files again, as after a certificate was renewed in place. The new
+certificate, key and CA files are loaded and checked before the swap: if they
+are unusable this signals an error and the old settings stay in force.
+Returns the new TLS-OPTIONS."
+  (let* ((l (find-broker-listener broker listener))
+         (old (listener-tls l)))
+    (unless old
+      (error 'mqtt-error :message (format nil "~a is not a TLS listener" l)))
+    (let ((new (prepare-server-tls (or tls old))))
+      (bt:with-lock-held ((listener-lock l))
+        (setf (listener-%tls l) new))
+      (log-event :info "reloaded TLS settings of ~a:~d" (listener-host l) (listener-port l))
+      new)))
 
 (defun broker-retained-count (broker)
   (with-broker-lock (broker) (hash-table-count (broker-retained broker))))
@@ -1664,16 +2196,60 @@ them with the CONNECTION- functions."
     (sort (loop for id being the hash-keys of (broker-sessions broker) collect id)
           #'string<)))
 
-(defun broker-disconnect-client (broker client-id &key (reason-code #x98))
+(defun disconnect-properties (reason-code server-reference reason-string)
+  "The properties of a DISCONNECT the broker sends with REASON-CODE, checked."
+  (unless (valid-reason-code-p reason-code :disconnect)
+    (error 'mqtt-error
+           :message (format nil "0x~2,'0x is not a DISCONNECT reason code" reason-code)))
+  (when (and server-reference (not (redirect-code-p reason-code)))
+    ;; The Server Reference goes with 0x9C or 0x9D (4.11).
+    (error 'mqtt-error
+           :message (format nil "a server reference needs reason code 0x9C or 0x9D, not 0x~2,'0x"
+                            reason-code)))
+  (check-type server-reference (or null string))
+  (check-type reason-string (or null string))
+  (append (when server-reference (list :server-reference server-reference))
+          (when reason-string (list :reason-string reason-string))))
+
+(defun disconnect-connection (conn reason-code properties)
+  "Send a DISCONNECT with REASON-CODE and PROPERTIES, then close."
+  (conn-send conn (make-instance 'disconnect-packet :reason-code reason-code
+                                                    :properties properties))
+  (conn-close conn))
+
+(defun broker-disconnect-client (broker client-id &key server-reference
+                                                       (reason-code
+                                                        (if server-reference #x9C #x98))
+                                                       reason-string)
   "Disconnect CLIENT-ID with a DISCONNECT carrying REASON-CODE (default 0x98,
-Administrative action). Its session continues as its session expiry says, and
-its will is published. Returns true if the client was connected."
-  (with-broker-lock (broker)
-    (let* ((session (gethash client-id (broker-sessions broker)))
-           (conn (and session (live-connection session))))
-      (when conn
-        (conn-close conn reason-code)
-        t))))
+Administrative action) and optional REASON-STRING. Its session continues as its
+session expiry says, and its will is published. Returns true if the client was
+connected.
+
+SERVER-REFERENCE sends the client to another server (4.11): REASON-CODE is
+then 0x9C (Use another server, the default) or 0x9D (Server moved)."
+  (let ((properties (disconnect-properties reason-code server-reference reason-string)))
+    (with-broker-lock (broker)
+      (let* ((session (gethash client-id (broker-sessions broker)))
+             (conn (and session (live-connection session))))
+        (when conn
+          (disconnect-connection conn reason-code properties)
+          t)))))
+
+(defun broker-redirect-clients (broker server-reference &key permanent reason-string)
+  "Send every connected client to another server (4.11): disconnect it with a
+DISCONNECT carrying SERVER-REFERENCE and 0x9C (Use another server) or, if
+PERMANENT, 0x9D (Server moved). To drain a broker, set BROKER-REDIRECT first so
+that clients connecting afterwards are sent there too. Returns how many clients
+were disconnected."
+  (let* ((reason-code (if permanent #x9D #x9C))
+         (properties (disconnect-properties reason-code server-reference reason-string)))
+    (with-broker-lock (broker)
+      (let ((conns (loop for c being the hash-keys of (broker-connections broker)
+                         when (eq (conn-state c) :connected) collect c)))
+        (dolist (conn conns)
+          (disconnect-connection conn reason-code properties))
+        (length conns)))))
 
 (defun broker-delete-session (broker client-id)
   "Discard CLIENT-ID's session, disconnecting the client (0x98) if it is

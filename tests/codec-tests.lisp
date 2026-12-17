@@ -328,6 +328,29 @@
   (signals connection-lost
     (read-packet (make-short-read-stream (octets #x30 #xFF #xFF #xFF #x7F) 7))))
 
+(test encode-copies-payloads-whole
+  ;; PUT-OCTETS copies a block at a time, from simple vectors, from other
+  ;; output buffers (properties) and from any other vector.
+  (let* ((payload (let ((a (make-array 70000 :element-type '(unsigned-byte 8))))
+                    (dotimes (i (length a) a) (setf (aref a i) (mod (* i 7) 256)))))
+         (props '(:user-properties (("k" . "v") ("big" . "x")) :content-type "a/b"))
+         (decoded (roundtrip (make-instance 'publish-packet :topic "t/u" :qos 1 :id 9
+                                                            :payload payload
+                                                            :properties props))))
+    (is (equalp payload (packet-payload decoded)))
+    (is (equal (getf props :user-properties)
+               (getf (packet-properties decoded) :user-properties)))
+    (is (equal "a/b" (getf (packet-properties decoded) :content-type))))
+  (let ((adjustable (make-array 3 :element-type '(unsigned-byte 8) :adjustable t
+                                  :fill-pointer 3 :initial-contents '(1 2 3))))
+    (is (equalp (octets 1 2 3)
+                (packet-payload (roundtrip (make-instance 'publish-packet :topic "t"
+                                                                          :payload adjustable))))))
+  (let ((buf (make-obuf 1)))
+    (mqtt5::put-octets buf (octets 1 2 3 4 5) :start 1 :end 4)
+    (mqtt5::put-octets buf #(9 8))
+    (is (equalp (octets 2 3 4 9 8) (obuf-octets buf)))))
+
 ;;; Reason codes a packet type does not allow are a protocol error, with
 ;;; restarts to accept them or substitute another code.
 
