@@ -81,6 +81,35 @@
 
 ;;; Raw socket access, for sending packets the client API refuses to build.
 
+;;; Log lines, for failure messages about intermittent problems.
+
+(defvar *collected-log* nil
+  "While WITH-COLLECTED-LOG runs, a cell holding the log lines, newest first.")
+
+(defvar *collected-log-lock* (bt:make-lock "collected log"))
+
+(defmacro with-collected-log (() &body body)
+  "Run BODY with every LOG-EVENT recorded for COLLECTED-LOG, from any thread."
+  (let ((saved (gensym)))
+    `(let ((,saved mqtt5:*log-function*))
+       (setf *collected-log* (list '())
+             mqtt5:*log-function*
+             (let ((cell *collected-log*))
+               (lambda (level control &rest args)
+                 (let ((line (format nil "~(~a~) ~a: ~?" level
+                                     (bt:thread-name (bt:current-thread)) control args)))
+                   (bt:with-lock-held (*collected-log-lock*)
+                     (push line (car cell)))))))
+       (unwind-protect (progn ,@body)
+         (setf mqtt5:*log-function* ,saved)))))
+
+(defun collected-log (&optional clear)
+  "The log lines recorded so far, oldest first. CLEAR starts afresh."
+  (when *collected-log*
+    (bt:with-lock-held (*collected-log-lock*)
+      (prog1 (reverse (car *collected-log*))
+        (when clear (setf (car *collected-log*) '()))))))
+
 (defmacro with-raw-connection ((stream &key (host "127.0.0.1") (port '*port*)) &body body)
   (let ((sock (gensym)))
     `(let* ((,sock (usocket:socket-connect ,host ,port :element-type '(unsigned-byte 8)))

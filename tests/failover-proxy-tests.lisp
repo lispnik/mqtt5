@@ -423,11 +423,19 @@ payload received."
       (is (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 4)))))
 
 (defun proxied-result (&rest client-args)
-  "PROXIED-ROUNDTRIP's payload, or a description of the error it signalled."
+  "PROXIED-ROUNDTRIP's payload, or a description of the error it signalled
+followed by what was logged meanwhile."
+  (collected-log t)
   (handler-case (apply #'proxied-roundtrip client-args)
-    (error (e) (format nil "~a: ~a" (type-of e) e))))
+    (error (e)
+      (sleep 0.5)
+      (format nil "~a: ~a~{~%    ~a~}" (type-of e) e (collected-log)))))
 
 (test proxy-with-tls-and-websocket
+  (with-collected-log ()
+    (proxy-with-tls-and-websocket-cases)))
+
+(defun proxy-with-tls-and-websocket-cases ()
   (with-ws-broker ()
     (with-test-proxy (proxy :http)
       (let ((result (proxied-result :url (format nil "ws://127.0.0.1:~d/mqtt" *port*)

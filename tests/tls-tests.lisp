@@ -114,16 +114,20 @@ or NIL."
   ;; one connection at once.
   (if (not (ensure-pki))
       (skip "openssl is not available")
-      (dolist (server '(:cl+ssl :pure-tls))
+      (with-collected-log ()
+       (dolist (server '(:cl+ssl :pure-tls))
         (with-tls-broker (server :verify :required)
           (dolist (client '(:cl+ssl :pure-tls))
             (let ((ok 0) (problems '()))
               (dotimes (i 15)
+                (collected-log t)
                 (let ((result (handler-case (tls-roundtrip client :cert t)
                                 (error (e) (format nil "~a: ~a" (type-of e) e)))))
                   (if (equal "secure" result)
                       (incf ok)
-                      (push (format nil "round trip ~d: ~a" i result) problems))))
+                      (push (format nil "round trip ~d: ~a~{~%    ~a~}" i result
+                                    (progn (sleep 0.5) (collected-log)))
+                            problems))))
               (is (= 15 ok) "~a client -> ~a broker: ~d/15 round trips~{~%  ~a~}"
                   client server ok (reverse problems)))
             (clear-tls-session-cache)
@@ -147,7 +151,7 @@ or NIL."
                        (mapc #'bt:join-thread threads)
                        (is (= 200 received) "~a client <-> ~a broker concurrent: ~d/200"
                            client server received)))
-                (disconnect c))))))))
+                (disconnect c)))))))))
 
 (defun openssl-fingerprint (file)
   "FILE's SHA-256 certificate fingerprint as octets, computed by openssl."
