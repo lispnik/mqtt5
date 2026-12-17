@@ -597,33 +597,66 @@ connection down.")
     (setf (conn-pending conn) nil)
     (decf (broker-pending-count broker))))
 
+(defun write-batch (conn items)
+  "Write ITEMS, taken from the outbox in order, flushing as few times as
+possible. Returns :CLOSE after a :CLOSE item, NIL if the connection must end
+(a failed write or store), else T."
+  (let* ((broker (conn-broker conn))
+         (tr (conn-transport conn))
+         (out '())                      ; octets to write, newest first
+         (durable 0))                   ; LSN known durable in this batch
+    (flet ((send ()
+             (when out
+               (let ((list (nreverse out)))
+                 (setf out '())
+                 (transport-send-octets-list tr list)
+                 (count-stat broker packets-sent (length list))
+                 (count-stat broker bytes-sent (reduce #'+ list :key #'length))))))
+      (handler-case
+          (loop for (item . rest) on items
+                do (when (gated-p item)
+                     (when (> (gated-lsn item) durable)
+                       ;; What is ready goes out first. Then one wait covers
+                       ;; every gated item in the batch: the store commits
+                       ;; them together.
+                       (send)
+                       (let ((lsn (loop for i in (cons item rest)
+                                        when (gated-p i) maximize (gated-lsn i))))
+                         ;; If the store failed the state behind this packet
+                         ;; may be lost: end the connection rather than
+                         ;; acknowledge it.
+                         (unless (store-wait (broker-store broker) lsn)
+                           (return-from write-batch nil))
+                         (setf durable lsn)))
+                     (setf item (gated-item item)))
+                   (when (eq item :close)
+                     (send)
+                     (return-from write-batch :close))
+                   (push (etypecase item
+                           (packet (encode-packet item))
+                           (aliasable (aliased-octets conn item))
+                           (vector item))
+                         out)
+                finally (send))
+        (error () (return-from write-batch nil))))
+    t))
+
 (defun writer-loop (conn)
-  (let ((tr (conn-transport conn)))
+  (let ((tr (conn-transport conn))
+        (outbox (conn-outbox conn)))
     (loop
-      (let ((item (mailbox-get (conn-outbox conn))))
-        (when (gated-p item)
-          ;; If the store failed the state behind this packet may be lost:
-          ;; end the connection rather than acknowledge it.
-          (unless (store-wait (broker-store (conn-broker conn)) (gated-lsn item))
-            (return))
-          (setf item (gated-item item)))
-        (when (eq item :close)
-          ;; Over WebSocket, send a Close frame and let the reader wait for
-          ;; the client's answer, so the client sees a clean close rather
-          ;; than a dropped connection (RFC 6455 7.1.1). The close deadline
-          ;; bounds the wait.
-          (transport-begin-close tr)
-          (return-from writer-loop))
-        (handler-case
-            (let ((octets (etypecase item
-                            (packet (encode-packet item))
-                            (aliasable (aliased-octets conn item))
-                            (vector item))))
-              (transport-send-octets tr octets)
-              (let ((broker (conn-broker conn)))
-                (count-stat broker packets-sent)
-                (count-stat broker bytes-sent (length octets))))
-          (error () (return)))))
+      ;; Everything queued goes out together: under load, many packets
+      ;; share one flush (one system call) instead of one each.
+      (let ((items (cons (mailbox-get outbox) (mailbox-drain outbox))))
+        (case (write-batch conn items)
+          (:close
+           ;; Over WebSocket, send a Close frame and let the reader wait for
+           ;; the client's answer, so the client sees a clean close rather
+           ;; than a dropped connection (RFC 6455 7.1.1). The close deadline
+           ;; bounds the wait.
+           (transport-begin-close tr)
+           (return-from writer-loop))
+          ((nil) (return)))))
     (transport-shutdown tr)))
 
 ;;; ------------------------------------------------------------------
@@ -637,14 +670,15 @@ connection down.")
   (let ((r (remaining-expiry stored)))
     (and r (<= r 0))))
 
-(defun build-outgoing-publish (delivery &key dup)
+(defun build-outgoing-publish (delivery &key dup
+                                         (remaining (remaining-expiry
+                                                     (delivery-stored delivery))))
   (let* ((stored (delivery-stored delivery))
          (msg (stored-message-message stored))
          (props (loop for (k v) on (message-properties msg) by #'cddr
                       when (member k '(:payload-format-indicator :content-type
                                        :response-topic :correlation-data :user-properties))
-                        append (list k v)))
-         (remaining (remaining-expiry stored)))
+                        append (list k v))))
     (when remaining
       (setf props (list* :message-expiry-interval (max remaining 1) props)))
     (when (delivery-sub-ids delivery)
@@ -658,13 +692,69 @@ connection down.")
                    :id (delivery-packet-id delivery)
                    :properties props)))
 
+;;; Encoding once per message. ROUTE-MESSAGE binds *PUBLISH-ENCODINGS*, and
+;;; subscribers that get the same packet share one encoding: QoS 0 copies are
+;;; the same octet vector (writers only read it), and QoS 1/2 copies are that
+;;; vector copied with their own packet identifier patched in. What differs
+;;; between the copies -- the message, QoS, retain flag, subscription
+;;; identifiers and remaining expiry -- is the key; a PUBLISH with anything
+;;; else specific to the connection must not be shared.
+
+(defvar *publish-encodings* nil
+  "While ROUTE-MESSAGE runs, a cell holding a short list of (key . octets).")
+
+(defconstant +publish-encodings-kept+ 8
+  "Encodings *PUBLISH-ENCODINGS* keeps. Subscribers whose subscription
+identifiers all differ share nothing; a short list keeps them cheap.")
+
+(defun publish-packet-id-offset (octets)
+  "Where the packet identifier is in an encoded QoS 1/2 PUBLISH: after the
+fixed header and the topic name (3.3.2)."
+  (let* ((header (1+ (loop for i from 1
+                           while (logbitp 7 (aref octets i))
+                           finally (return i))))
+         (topic-length (logior (ash (aref octets header) 8) (aref octets (1+ header)))))
+    (+ header 2 topic-length)))
+
+(defun shared-publish-octets (delivery)
+  "DELIVERY's PUBLISH, encoded once for every subscriber that gets the same
+packet (see *PUBLISH-ENCODINGS*)."
+  (let* ((cell *publish-encodings*)
+         (stored (delivery-stored delivery))
+         (qos (delivery-qos delivery))
+         (retain (and (delivery-retain delivery) t))
+         (ids (delivery-sub-ids delivery))
+         (remaining (remaining-expiry stored))
+         (entry (find-if (lambda (e)
+                           (destructuring-bind (s q r i x) (car e)
+                             (and (eq s stored) (eql q qos) (eq r retain)
+                                  (equal i ids) (eql x remaining))))
+                         (car cell)))
+         (octets (if entry
+                     (cdr entry)
+                     (let ((octets (encode-packet
+                                    (build-outgoing-publish delivery :remaining remaining))))
+                       (push (cons (list stored qos retain ids remaining) octets) (car cell))
+                       (when (> (length (car cell)) +publish-encodings-kept+)
+                         (setf (car cell) (subseq (car cell) 0 +publish-encodings-kept+)))
+                       octets))))
+    (if (zerop qos)
+        octets
+        (let ((copy (copy-seq octets))
+              (offset (publish-packet-id-offset octets))
+              (id (delivery-packet-id delivery)))
+          (setf (aref copy offset) (ldb (byte 8 8) id)
+                (aref copy (1+ offset)) (ldb (byte 8 0) id))
+          copy))))
+
 (defun send-delivery (conn delivery &key dup)
   "Encode and queue DELIVERY. Returns NIL if the packet exceeds the client's
 maximum packet size, in which case it is discarded (3.1.2.11.4). The size is
 that of the packet in full: a topic alias, applied later by the writer, never
 makes it larger than that."
-  (let* ((packet (build-outgoing-publish delivery :dup dup))
-         (octets (encode-packet packet))
+  (let* ((octets (if (and *publish-encodings* (not dup))
+                     (shared-publish-octets delivery)
+                     (encode-packet (build-outgoing-publish delivery :dup dup))))
          (limit (conn-maximum-packet-size conn)))
     (if (and limit (> (length octets) limit))
         (progn
@@ -672,8 +762,15 @@ makes it larger than that."
                      (length octets) (conn-client-id conn) limit)
           (count-stat (conn-broker conn) messages-dropped)
           nil)
-        (progn (conn-send conn (if (use-outbound-alias-p conn (packet-topic packet))
-                                   (make-aliasable packet octets)
+        (progn (conn-send conn (if (use-outbound-alias-p
+                                    conn (message-topic
+                                          (stored-message-message (delivery-stored delivery))))
+                                   ;; The writer re-encodes it with an alias,
+                                   ;; outside the broker lock; OCTETS (perhaps
+                                   ;; shared) is the fallback and is never
+                                   ;; changed.
+                                   (make-aliasable (build-outgoing-publish delivery :dup dup)
+                                                   octets)
                                    octets))
                (count-stat (conn-broker conn) messages-sent)
                t))))
@@ -755,19 +852,27 @@ maximum allows."
 subscriptions it went to. Broker lock held."
   (let ((topic (message-topic (stored-message-message stored)))
         (origin (stored-message-origin stored))
-        (count 0))
-    (multiple-value-bind (plain shared) (trie-match (broker-trie broker) topic)
-      (let ((per-client (make-hash-table :test 'equal)))
-        (loop for (cid . entry) in plain
-              do (unless (and (subscription-no-local (sub-entry-subscription entry))
-                              (equal cid origin))
-                   (push entry (gethash cid per-client))))
-        (maphash (lambda (cid entries)
-                   (let ((session (gethash cid (broker-sessions broker))))
-                     (when session
-                       (incf count)
-                       (deliver-to-session broker session stored entries))))
-                 per-client))
+        (count 0)
+        (*publish-encodings* (list '())))
+    (multiple-value-bind (plain shared plain-nodes) (trie-match (broker-trie broker) topic)
+      (flet ((deliver (cid entries)
+               (let ((session (gethash cid (broker-sessions broker))))
+                 (when session
+                   (incf count)
+                   (deliver-to-session broker session stored entries))))
+             (wanted-p (cid entry)
+               (not (and (subscription-no-local (sub-entry-subscription entry))
+                         (equal cid origin)))))
+        (if (<= plain-nodes 1)
+            ;; From one trie node, so one entry per client: nothing to merge.
+            (loop for (cid . entry) in plain
+                  do (when (wanted-p cid entry)
+                       (deliver cid (list entry))))
+            (let ((per-client (make-hash-table :test 'equal)))
+              (loop for (cid . entry) in plain
+                    do (when (wanted-p cid entry)
+                         (push entry (gethash cid per-client))))
+              (maphash #'deliver per-client))))
       (loop for ((name . node) . group) in shared
             do (let ((cid (choose-shared-member broker (list name node) group)))
                  (when cid

@@ -154,15 +154,18 @@ first level do not match topics beginning with '$' (4.7.2)."
     found))
 
 (defun trie-match (root topic)
-  "Return two values: a list of (client-id . value) for ordinary subscribers
-and a list of (share-key . group-hash-table) for shared groups, where share-key
-is a cons (share-name . node) unique to the group's filter."
-  (let ((plain '()) (shared '())
+  "Return three values: a list of (client-id . value) for ordinary subscribers,
+a list of (share-key . group-hash-table) for shared groups, where share-key
+is a cons (share-name . node) unique to the group's filter, and the number of
+nodes the ordinary subscribers came from. A client appears more than once in
+the first list only if that number is more than one."
+  (let ((plain '()) (shared '()) (plain-nodes 0)
         ;; Pending (node levels first) states. Each trie node is reached by
         ;; one path only, so this visits each node at most once.
         (pending (list (list root (split-topic topic) t))))
     (flet ((collect (node)
-             (when (tnode-subscribers node)
+             (unless (table-empty-p (tnode-subscribers node))
+               (incf plain-nodes)
                (maphash (lambda (cid v) (push (cons cid v) plain))
                         (tnode-subscribers node)))
              (when (tnode-shared node)
@@ -181,4 +184,4 @@ is a cons (share-name . node) unique to the group's filter."
                              (plus (and (not dollar) (tnode-child node "+"))))
                          (when plus (push (list plus (cdr levels) nil) pending))
                          (when exact (push (list exact (cdr levels) nil) pending))))))))
-    (values plain shared)))
+    (values plain shared plain-nodes)))

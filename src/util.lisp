@@ -71,7 +71,12 @@ with SETF.")
   (cv (bt:make-condition-variable))
   (head nil)
   (tail nil)
-  (count 0 :type fixnum))
+  (count 0 :type fixnum)
+  ;; Threads waiting in MAILBOX-GET. A put wakes one only if there is one: a
+  ;; consumer that is busy finds the item when it next looks, and the
+  ;; notification would be a wasted system call per item. Updated
+  ;; atomically: a wait that unwinds may not hold the lock.
+  (waiting 0 :type sb-ext:word))
 
 (defun make-mailbox () (%make-mailbox))
 
@@ -83,7 +88,8 @@ with SETF.")
           (setf (mailbox-head mailbox) cell))
       (setf (mailbox-tail mailbox) cell)
       (incf (mailbox-count mailbox)))
-    (bt:condition-notify (mailbox-cv mailbox)))
+    (when (plusp (mailbox-waiting mailbox))
+      (bt:condition-notify (mailbox-cv mailbox))))
   item)
 
 (defun mailbox-get (mailbox &key timeout)
@@ -98,13 +104,16 @@ returned, NIL if TIMEOUT (seconds) elapsed first. TIMEOUT NIL waits forever."
             (unless (cdr head) (setf (mailbox-tail mailbox) nil))
             (decf (mailbox-count mailbox))
             (return (values (car head) t))))
-        (if deadline
-            (let ((remaining (- deadline (now))))
-              (when (<= remaining 0)
-                (return (values nil nil)))
-              (bt:condition-wait (mailbox-cv mailbox) (mailbox-lock mailbox)
-                                 :timeout remaining))
-            (bt:condition-wait (mailbox-cv mailbox) (mailbox-lock mailbox)))))))
+        (let ((remaining (and deadline (- deadline (now)))))
+          (when (and remaining (<= remaining 0))
+            (return (values nil nil)))
+          (sb-ext:atomic-incf (mailbox-waiting mailbox))
+          (unwind-protect
+               (if remaining
+                   (bt:condition-wait (mailbox-cv mailbox) (mailbox-lock mailbox)
+                                      :timeout remaining)
+                   (bt:condition-wait (mailbox-cv mailbox) (mailbox-lock mailbox)))
+            (sb-ext:atomic-decf (mailbox-waiting mailbox))))))))
 
 (defun mailbox-drain (mailbox)
   "Remove and return all queued items, oldest first."

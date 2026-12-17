@@ -29,6 +29,13 @@ make examples
 # One example
 sbcl --non-interactive --load examples/pubsub.lisp
 
+# Broker benchmarks (under 30 s): msgs/s, latency, CPU/consing/flushes per message.
+# BENCH_SCENARIOS=fan-in,fan-out,connections,trie,route,store picks some;
+# BENCH_PROFILE=flat runs sb-sprof. Numbers are noisy on a shared machine:
+# compare medians of runs alternating old and new code, or the route
+# scenario, which is timed on the thread's CPU clock.
+make bench
+
 # Fuzz the codec and a live broker (minutes; exits non-zero on findings)
 make fuzz
 FUZZ_CODEC=200000 FUZZ_BROKER=5000 FUZZ_SEED=42 make fuzz
@@ -87,6 +94,8 @@ QoS 1/2 publishes, subscribes, unsubscribes, re-authentication and requests are 
 ### Broker threading
 
 One accept thread per listener (listeners can be added and removed while the broker runs), a reader and a writer thread per connection, and one housekeeping thread (keep alive, will delays, session expiry). A single broker lock guards sessions, subscriptions and retained messages; the sections of `broker.lisp` marked "broker lock held" assume the caller holds it. Outbound packets are queued to the connection's writer thread, so a slow subscriber never blocks a publisher. State is in memory, mirrored to the store if the broker has one.
+
+The writer sends everything queued for it with one flush (`write-batch`), keeping the store gating below. `route-message` binds `*publish-encodings*` so that subscribers that get the same PUBLISH share one encoding (`shared-publish-octets`). QoS 0 copies are the same octet vector, so never mutate queued octets. QoS 1/2 copies have their own packet identifier patched in. Anything that makes an outgoing PUBLISH differ per connection must go into that cache's key or bypass the cache. Topic aliases bypass it: for a client that accepts aliases, `send-delivery` queues an `aliasable` (the packet plus the full, possibly shared, octets), and the writer encodes a copy that carries the alias (`aliased-octets`).
 
 ### Persistence rules
 
