@@ -587,7 +587,7 @@ client.
 
 ## Tests
 
-`make test` runs 1006 checks:
+`make test` runs 1051 checks:
 
 - **Codec:** every packet type, malformed and fuzzed input, UTF-8 edge cases and property
   rules.
@@ -619,6 +619,70 @@ prints its seed so it can be reproduced.
 CI (`.github/workflows/test.yml`) runs the tests, the examples and a short
 fuzz run on Linux. It uses the dependency versions pinned in `ocicl.csv`, and
 it fails if any test was skipped.
+
+## Performance
+
+`make bench` runs `bench/broker-bench.lisp`, which takes under 30 seconds.
+Each scenario starts its own broker and drives it from raw sockets in the same
+process:
+
+- **fan-in:** `BENCH_PUBLISHERS` (8) publishers to one subscriber, QoS 0 and 1.
+- **fan-out:** one publisher to `BENCH_SUBSCRIBERS` (50) subscribers.
+- **connections:** connect `BENCH_CONNECTIONS` (1000) clients; connections per
+  second and memory per connection.
+- **trie:** `BENCH_SUBSCRIPTIONS` (100,000) subscriptions with wildcards in
+  the subscription trie; insert and match rates.
+- **route:** the work one PUBLISH does under the broker lock, timed on the
+  thread's CPU clock.
+- **store:** QoS 1 fan-in with a file store.
+
+Throughput runs report messages per second, p50 and p99 latency, and CPU
+time, bytes consed and broker flushes per message. `BENCH_SCENARIOS`
+(comma-separated) picks scenarios, `BENCH_SECONDS`, `BENCH_PAYLOAD` and
+`BENCH_WINDOW` set the run length, payload size and messages in flight per
+publisher, and `BENCH_PROFILE=flat` or `graph` profiles each scenario with
+sb-sprof.
+
+These numbers come from an 8-core Apple M-series laptop (SBCL 2.6.8,
+64-byte payloads) that was running other heavy work at the time. They are
+medians of three runs, alternating between old and new code, and runs varied
+by up to 40%. Treat them as relative, not as capacity figures:
+
+| Scenario | Before | After |
+|---|---|---|
+| fan-in 8→1 QoS 0 | 115k msg/s, p50 1.4 ms | 172k msg/s, p50 0.8 ms |
+| fan-in 8→1 QoS 1 | 83k msg/s | 108k msg/s |
+| fan-out 1→50 QoS 0 | 150k msg/s, p50 6.9 ms | 397k msg/s, p50 2.1 ms |
+| fan-out 1→50 QoS 1 | 141k msg/s | 236k msg/s |
+| file store 4→1 QoS 1 | 89k msg/s | 112k msg/s |
+| route 1→50, CPU per PUBLISH under the lock | 83–103 µs | 10–11 µs |
+| route 1→50 with 4 KB payloads | 1.7–2.0 ms | 10–23 µs |
+
+Three changes produced these gains:
+
+- Payloads are copied into packets as one block, not one octet at a time.
+- Subscribers that get the same PUBLISH share one encoding, and QoS 1/2
+  copies differ only in the packet identifier patched into them.
+- Each connection's writer sends everything queued for it with one flush,
+  where it used to flush after every packet.
+
+Most of the CPU time that remains is spent in system calls and in thread
+handoffs. These follow from the one-reader-and-one-writer-per-connection
+design.
+
+Limits to know about when running many connections:
+
+- **Memory per connection:** each connection has two threads. On ARM64,
+  SBCL's garbage collector zeroes the unused part of every thread's control
+  stack, so after the first collection each thread holds its whole stack
+  (2 MB by default) in memory. That is about 4 MB per connection. To cut it,
+  start SBCL with a smaller stack. With `--control-stack-size 256KB` the
+  benchmark measured 0.6 MB per connection, and the test suite passes. Hooks
+  that recurse deeply may need more.
+- **Descriptors on macOS:** SBCL on macOS waits on file descriptors with
+  `select(2)`, which fails for descriptors numbered 1024 and above. A broker
+  there serves about 1000 connections at most, whatever `ulimit -n` says.
+  Linux builds use `poll(2)` and have no such limit.
 
 ## Examples
 
